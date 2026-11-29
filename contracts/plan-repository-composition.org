@@ -1,0 +1,202 @@
+#+title: Optional composition of contract-based repositories
+#+date: 2026-11-29
+
+* Status and purpose
+
+Implemented for contracts 0.9.0 on 2026-11-29. The user subsequently authorized
+implementation, commits, pushes and package publication. Release verification
+is separate from implementation and is reported from the actual Git/PyPI state.
+Implement in =snakemake-guix/contracts/=, the maintained source of
+=snakemake-contracts=. The standalone =~/projects/src/snakemake-contracts=
+checkout stopped at 0.5.0 and is not the implementation destination.
+
+Allow independently usable repositories with the same =modules/<module>/=
+architecture to compose through explicit contracts. Pass repository context
+recursively when needed rather than teaching every consuming root workflow
+how to locate foreign modules. Physical nesting is optional: siblings,
+submodules and separate checkouts should use the same mechanism.
+
+First consumers:
+- =~/spheres/work/projet-pouvoir-action=: analyses and publication outputs.
+- =~/spheres/work/cgdd-sevs-ecf=: Superset host and its existing workflows.
+
+Both must continue to work independently. Connecting them explicitly allows
+Superset to request this project's publication tables and build their producers.
+This does not promise an independent Superset installation in pouvoir-action.
+
+* Current implementation and constraints
+
+- =contracts/src/snakemake_contracts/contracts.py= implements =module_context=,
+  =ModuleContext=, =require=, =provides= and Python exports.
+- =module_context= derives the owning repository from the resolved Snakefile
+  path. =require= and =python= resolve producers under that one repository.
+- =out= respects the active module's output directory, but foreign =provides=
+  assumes =<repo>/modules/<producer>/out=. Composition must unify these paths.
+- Root Snakefiles currently generate their own module import blocks and pass
+  module configuration plus absolute =out/data/cache= directories.
+- Superset's =module_repo_root= selects one module tree; it does not compose
+  project contexts. Its publication catalogs also depend on that tree.
+- Existing =require= calls often execute at parse time. Loading a module can
+  resolve dependencies of rules that the requested execution will not use.
+
+* Required semantics
+
+** Explicit repository context
+
+Introduce a small repository context and resolver, with API names finalized
+after the prototype. Keep project identity, checkout location, effective
+configuration, module locations and declared external connections together.
+Do not use process-global mutable resolution state or automatically scan sibling
+directories. Relative connection paths resolve against the declaring project.
+
+Pass context through the module configuration/import boundary in a form that
+survives Snakemake job reconstruction and works with the pinned Snakemake
+version. Prototype serialization before choosing Python objects versus plain
+configuration data. Module-local configuration remains separate from assembly
+metadata; propagate references rather than recursively copying project configs.
+
+** Ownership and identity
+
+A module instance is identified by its project and module, not its basename
+alone. Resolve unqualified dependencies within the owning project; crossing a
+project boundary requires an explicit connection or binding. Do not use
+first-match search paths to pick among duplicate module names.
+
+When Superset requests pouvoir-action's output, its producer runs with
+pouvoir-action's settings and dependencies. Its =_nomenclatures= does not become
+the host's =_nomenclatures= because the host imported it. Different pins may
+coexist under distinct rule namespaces and output directories.
+
+Reaching the same project/module through two paths must reuse one instance or
+reject conflicting configurations. Detect collisions after rule-name mangling.
+Do not infer equivalence from matching module names or commits alone.
+
+** Resolve only when requested
+
+Declaring an unused external connection must not require its checkout to exist
+or inspect its configuration, contracts or modules. A request activates that
+connection, validates it, and carries the producer's owning context onward.
+Report missing projects, modules and keys with the complete request chain.
+
+Apply the same resolution to data contracts, Python exports and publication
+catalog locations. A Python export locates source; it does not itself require
+running the producer's data workflow.
+
+Distinguish cycles in repository declarations from cycles in actual dependency
+requests. Declarations may point back to an already known project. Memoize
+resolved instances and reject dependency cycles with an actionable chain.
+
+** Workflow assembly and laziness limits
+
+Resolved producer outputs must have matching producing rules registered before
+Snakemake plans the DAG. A path resolver alone is insufficient. Build a shared
+assembly helper that root workflows can use without importing either root's
+deployment hooks, default targets or other orchestration side effects.
+
+Prototype a supported mechanism to discover and register the transitive module
+closure during workflow construction. Determine whether requests collected
+while importing modules can safely trigger further imports, or whether an
+explicit declarative dependency surface is required. Do not assume repeated
+parsing or imports during DAG construction are supported.
+
+The initial guarantee is laziness at the declared module/import boundary and
+execution only of the selected target closure. Do not claim rule-level lazy
+resolution while module Snakefiles make eager =require= calls. Test and document
+that limitation. If stronger laziness is necessary, design it explicitly after
+the prototype rather than silently omitting dependencies.
+
+** Output ownership
+
+Use one resolved module instance to supply both contract paths and imported
+rule output paths, including configured output directories. Keep lexical path
+handling consistent where build directories are symlinks.
+
+Reject distinct active instances that claim the same output destinations.
+Default to separate build directories for different project contexts. Existing
+build links are an explicit optimization, not evidence that code and configs
+agree. Do not claim the resolver coordinates independent concurrent Snakemake
+processes; shared writable builds still need one execution owner or separate
+destinations.
+
+* Implementation sequence
+
+1. Establish the baseline in the maintained checkout. Inspect contracts tests,
+   package definitions and both consumers' context, catalog and import paths.
+   Record the actual pinned sources: pouvoir-action currently pins contracts
+   0.8.3 from snakemake-guix commit
+   =b153c57f98c4501a4eaf906c111a8905de65047d= in
+   =guix/snakemake-contracts-manifest.scm=. Recheck pins before migration.
+2. Prototype two tiny repositories and a transitive third dependency. Give the
+   first two a same-named module with different configs and outputs. Prove
+   context transport, namespace isolation, producer registration and execution
+   under Snakemake. Resolve the assembly question above before expanding APIs.
+3. Implement context and resolver primitives in the contracts package. Route
+   =out=, =require=, =provides=, Python exports and catalog lookup through a
+   consistent module location model. Keep standalone local use straightforward.
+4. Implement the reusable assembly helper and inspection diagnostics. Share
+   resolution with CLI validation so reported paths match workflow paths.
+   Include project, module, checkout and effective destination in diagnostics;
+   do not print credentials or whole configuration dictionaries.
+5. Document the configuration and API with runnable sibling and nested examples.
+   Update affected APIs and callers together; do not introduce speculative
+   compatibility layers. Select a package version appropriate to API changes.
+6. Update package definitions and consumer Guix pins using the repository's
+   actual release conventions. Rebuild shell caches where required. A pin bump
+   follows implementation and validation; it cannot add the capability alone.
+7. Migrate the two consumers to the common assembly/resolution mechanism.
+   Preserve their own default targets and project-owned configurations. Prove
+   each works alone before exercising the explicit connection.
+8. Prove the Superset route with the three savoir-faire publication tables and
+   one dashboard. Keep dashboard registration, access, SQL publication and
+   deployment policy in the Superset project. Revise its existing artifact
+   migration plan to name direct composition as the local route. A pinned
+   package remains a separate option for consuming finished outputs remotely.
+
+* Validation and acceptance
+
+Use meaningful resolver tests and real Snakemake integration fixtures:
+- Each project works with the external checkout absent when unused.
+- Requesting an absent connection fails with the originating contract chain.
+- A -> B -> C resolution passes each owner's configuration correctly.
+- Same-named modules at different pins remain isolated; configured contract
+  paths equal producing-rule output paths.
+- Repeated requests reuse one instance; conflicting bindings, mangled names,
+  overlapping output destinations and actual dependency cycles are diagnosed.
+- Python exports and publication catalogs follow the same owning project.
+- Dry runs and graph inspection register the necessary producers without jobs,
+  downloads, tunnels, publication or deployment side effects.
+- A tiny real build produces the expected owner-specific values and a second
+  run is up to date. Include subprocess/job reconstruction in this check.
+- Existing contracts, wrapper and export-plugin tests continue to pass.
+
+For consumer validation, use their documented Guix development environments.
+Run verbose dry runs before narrowly targeted real builds, following each
+consumer's instructions. Do not run expensive full analyses just to prove
+composition. Compare staged tables against the existing exports for the pilot.
+
+Done means both independent arrangements and the connected arrangement are
+demonstrated, the contract and imported rule paths agree, and the package—not
+duplicated root-level search logic—owns recursive repository resolution.
+
+* Scope and execution boundaries
+
+The original planning-only boundary was superseded by the user's explicit
+implementation and release requests. Preserve unrelated working-tree changes
+and follow each repository's instructions. No live artifact change, dashboard
+deployment, SQL publication or access grant is part of this implementation.
+
+* Implementation evidence
+
+- The contracts, wrapper, publication-metrics and typing suite passes 70 checks.
+- Real Snakemake fixtures prove A -> B -> C ownership, job reconstruction,
+  configured/symlinked paths, graph construction and an up-to-date second run.
+  Configuration transport also works through the small =WorkflowLike= interface.
+- Static cycles are checked between registered rule inputs/outputs, not module
+  names: reciprocal module requests can validly connect independent rules.
+- The local connected pilot schedules two small jobs: producer-owned export of
+  existing JSON rows into Parquet, followed by Superset staging. It built 1,323
+  pair rows, 70 lever rows and 20 coverage rows in separate writable builds.
+- The pilot dashboard is local-only and Admin-only; host access/dashboard tests
+  pass. No container, live artifact or deployed service is changed.
+- Existing owner artifacts were explicitly reused through independent Btrfs
+  copy-on-write snapshots, not shared writable build symlinks.

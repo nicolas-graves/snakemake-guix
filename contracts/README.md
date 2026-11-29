@@ -43,6 +43,8 @@ dependency metadata next to the module that owns it.
 
 ## Scope
 
+For explicit connections between projects, see [Repository composition](https://github.com/nicolas-graves/snakemake-guix/blob/master/contracts/COMPOSITION.md).
+
 - resolve declared outputs by logical key
 - locate module output directories
 - validate `provides.yaml` files
@@ -191,6 +193,9 @@ The repository also includes a separate package, `snakemake_contracts_wrapper`
 See [`wrapper/README.md`](wrapper/README.md) for usage and its surface.
 
 ## Current Surface
+
+- `WorkflowAssembly(workflow, root, config)` for recursive workflow construction
+- `RepositoryResolver(root, config=None)` for owner-aware paths and diagnostics
 
 - `load_provides(module, repo_root=None)`
 - `provides(module, key, repo_root=None)`

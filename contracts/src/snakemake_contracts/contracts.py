@@ -4,9 +4,12 @@ import os
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, MutableMapping, Protocol
+from typing import TYPE_CHECKING, Any, Literal, MutableMapping, Protocol
 
 import yaml
+
+if TYPE_CHECKING:
+    from .composition import ModuleInstance, RepositoryResolver
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,21 @@ class ModuleContext:
     repo_root: Path
     config: MutableMapping[str, Any]
     standalone: StandaloneMode
+    resolver: RepositoryResolver | None = None
+    instance: ModuleInstance | None = None
+    requests: list[dict[str, str]] | None = None
+    transport: dict[str, Any] | None = None
+
+    def _collect_request(self, producer: str, key: str, kind: str = "data") -> None:
+        if self.transport is not None and not self.transport["importing"]:
+            assert self.resolver is not None and self.instance is not None
+            repo, name = self.resolver._producer(self.instance.repository, producer)
+            if [repo.identity, name] not in self.transport["registered"]:
+                raise ContractError(f"late data request: {self.instance.identity} -> {producer}:{key}; "
+                                    "register its producer with assembly.include(...) before DAG planning")
+            return
+        if self.requests is not None:
+            self.requests.append({"producer": producer, "key": key, "kind": kind})
 
     def _directory(self, key: str, local_name: str) -> str:
         if self.standalone == "local-defaults":
@@ -77,6 +95,8 @@ class ModuleContext:
         return load_provides(self._module_name(), repo_root=self.repo_root)
 
     def out(self, key: str) -> str:
+        if self.instance is not None:
+            return self.instance.output(key)
         mapping = self._provided_outputs
         if key not in mapping:
             module = self._module_name()
@@ -86,6 +106,12 @@ class ModuleContext:
     def require(self, producer: str, key: str) -> str:
         self._module_name()
         override = self.config.get(key)
+        if self.resolver is not None and self.instance is not None:
+            if override:
+                return str(override)
+            path = self.resolver.resolve(self.instance, producer, key)
+            self._collect_request(producer, key)
+            return path
         return str(override or provides(producer, key, repo_root=self.repo_root))
 
     def python(self, producer: str, name: str) -> str:
@@ -95,7 +121,30 @@ class ModuleContext:
         its directory on PYTHONPATH, so the script does a plain ``import name``.
         """
         self._module_name()
+        if self.resolver is not None and self.instance is not None:
+            return self.resolver.resolve(self.instance, producer, name, kind="python")
         return str(python_export(producer, name, repo_root=self.repo_root))
+
+    def catalog(self, producer: str, filename: str = "publication_metrics.json") -> str:
+        """Locate a producer-owned catalog without activating its data workflow."""
+        self._module_name()
+        if self.resolver is not None and self.instance is not None:
+            return self.resolver.resolve(self.instance, producer, filename, kind="catalog")
+        if Path(filename).name != filename or filename in {".", ".."}:
+            raise ContractError(f"invalid catalog filename {filename!r}")
+        path = modules_dir(self.repo_root) / producer / filename
+        if not path.is_file():
+            raise ContractError(f"missing catalog {path}")
+        return str(path)
+
+    def producer_out_dir(self, producer: str) -> str:
+        """The producer's effective output tree, registering its data workflow."""
+        self._module_name()
+        if self.resolver is not None and self.instance is not None:
+            instance = self.resolver.request_module(producer, owner=self.instance.repository)
+            self._collect_request(producer, "", kind="directory")
+            return str(instance.config["out"])
+        return str(out_dir(producer, self.repo_root))
 
     def pythonpath(self, *exports: str) -> str:
         """PYTHONPATH entries of `exports` (ctx.python paths), for a shell rule's
@@ -178,7 +227,28 @@ def module_context(
     if standalone not in ("required-config", "local-defaults"):
         raise ValueError(f"unsupported standalone mode: {standalone!r}")
 
-    module_dir = Path(workflow.snakefile).resolve().parent
+    # Snakemake 9's snakefile property uses its immediate Python caller's
+    # filename. Inside a library helper that would point at this .py file.
+    included = getattr(workflow, "included_stack", None)
+    snakefile = included[-1].get_path_or_uri(secret_free=False) if included else workflow.snakefile
+    module_dir = Path(snakefile).resolve().parent
+    from .composition import CONTEXT_KEY, RepositoryResolver
+
+    metadata = config.get(CONTEXT_KEY)
+    resolver = instance = None
+    if metadata is not None:
+        assembly = getattr(workflow, "_contracts_assembly", None)
+        resolver = assembly.resolver if assembly is not None else RepositoryResolver(
+            metadata["root"], metadata.get("config"), configfile=metadata["configfile"]
+        )
+        repo = resolver.repositories.get(Path(metadata["root"]).resolve())
+        if repo is None:
+            raise ContractError(f"unknown repository context {metadata['project']}")
+        instance = resolver.module(repo, metadata["module"])
+        if module_dir != instance.directory.resolve():
+            raise ContractError(f"context for {instance.identity} supplied to {module_dir}")
+        # The reserved assembly envelope is separate from the module's settings.
+        config = {key: value for key, value in config.items() if key != CONTEXT_KEY}
     config_path = (module_dir / configfile).resolve()
     if not config and (standalone == "required-config" or config_path.exists()):
         workflow.configfile(str(config_path))
@@ -188,6 +258,10 @@ def module_context(
         repo_root=module_dir.parent.parent,
         config=config,
         standalone=standalone,
+        resolver=resolver,
+        instance=instance,
+        requests=metadata.get("requests") if metadata is not None and assembly is None else None,
+        transport=metadata.get("state") if metadata is not None else None,
     )
 
 

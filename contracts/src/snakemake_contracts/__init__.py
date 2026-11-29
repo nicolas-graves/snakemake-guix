@@ -1,3 +1,4 @@
+from .composition import RepositoryContext, RepositoryResolver, ModuleInstance, WorkflowAssembly
 from .contracts import (
     ContractError,
     ModuleContext,
@@ -13,6 +14,10 @@ from .contracts import (
 )
 
 __all__ = [
+    "RepositoryContext",
+    "RepositoryResolver",
+    "ModuleInstance",
+    "WorkflowAssembly",
     "ContractError",
     "ModuleContext",
     "list_modules",
