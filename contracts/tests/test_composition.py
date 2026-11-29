@@ -39,11 +39,13 @@ class CompositionTests(unittest.TestCase):
             "from snakemake_contracts import module_context\n"
             "from types import SimpleNamespace\n"
             "ctx = module_context(SimpleNamespace(snakefile=workflow.snakefile, configfile=workflow.configfile), config)\n"
+            "__import__('json').dumps(config['__contracts__'])\n"
             f"dependency = ctx.require({dependency!r}, 'value')\n" if dependency else
             "from pathlib import Path\n"
             "from snakemake_contracts import module_context\n"
             "from types import SimpleNamespace\n"
             "ctx = module_context(SimpleNamespace(snakefile=workflow.snakefile, configfile=workflow.configfile), config)\n"
+            "__import__('json').dumps(config['__contracts__'])\n"
             "dependency = []\n"
         )
         with (directory / "Snakefile").open("a") as stream:
@@ -226,6 +228,20 @@ class CompositionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unused::same:value", result.stdout + result.stderr)
         module_file.write_text(original)
+        # A repository declaration may point back to an already active owner.
+        # The small workflow interface must retain the root's effective config,
+        # including values not present in its on-disk YAML.
+        self.module("a", "seed")
+        self.module("c", dependency="back::seed")
+        self.config("c", connections={"back": {"path": "../a"}})
+        root_file = root / "Snakefile"
+        root_file.write_text(root_file.read_text().replace(
+            "assembly = WorkflowAssembly", "config['seed'] = {'owner_value': 'OVERRIDE', 'out': 'chosen'}\nassembly = WorkflowAssembly"))
+        value.unlink()
+        result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(value.read_text(), "abcOVERRIDE")
+        self.assertEqual((root / "chosen/value.txt").read_text(), "OVERRIDE")
         # A real rule-output cycle, rather than reciprocal module declarations.
         self.module("c", dependency="back::same")
         self.config("c", connections={"back": {"path": "../a"}})

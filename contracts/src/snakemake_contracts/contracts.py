@@ -54,6 +54,10 @@ class ModuleContext:
     transport: dict[str, Any] | None = None
 
     def _collect_request(self, producer: str, key: str, kind: str = "data") -> None:
+        if kind in {"python", "catalog"}:
+            if self.requests is not None and self.transport is not None and self.transport["importing"]:
+                self.requests.append({"producer": producer, "key": key, "kind": kind})
+            return
         if self.transport is not None and not self.transport["importing"]:
             assert self.resolver is not None and self.instance is not None
             repo, name = self.resolver._producer(self.instance.repository, producer)
@@ -122,14 +126,18 @@ class ModuleContext:
         """
         self._module_name()
         if self.resolver is not None and self.instance is not None:
-            return self.resolver.resolve(self.instance, producer, name, kind="python")
+            path = self.resolver.resolve(self.instance, producer, name, kind="python")
+            self._collect_request(producer, name, kind="python")
+            return path
         return str(python_export(producer, name, repo_root=self.repo_root))
 
     def catalog(self, producer: str, filename: str = "publication_metrics.json") -> str:
         """Locate a producer-owned catalog without activating its data workflow."""
         self._module_name()
         if self.resolver is not None and self.instance is not None:
-            return self.resolver.resolve(self.instance, producer, filename, kind="catalog")
+            resolved = self.resolver.resolve(self.instance, producer, filename, kind="catalog")
+            self._collect_request(producer, filename, kind="catalog")
+            return resolved
         if Path(filename).name != filename or filename in {".", ".."}:
             raise ContractError(f"invalid catalog filename {filename!r}")
         path = modules_dir(self.repo_root) / producer / filename
@@ -241,6 +249,9 @@ def module_context(
         resolver = assembly.resolver if assembly is not None else RepositoryResolver(
             metadata["root"], metadata.get("config"), configfile=metadata["configfile"]
         )
+        if assembly is None:
+            for root, declaration in metadata.get("state", {}).get("repositories", {}).items():
+                resolver._repository(Path(root), declaration["config"], declaration["configfile"])
         repo = resolver.repositories.get(Path(metadata["root"]).resolve())
         if repo is None:
             raise ContractError(f"unknown repository context {metadata['project']}")

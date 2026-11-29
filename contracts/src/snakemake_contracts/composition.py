@@ -270,7 +270,7 @@ class WorkflowAssembly:
         self.imported: set[tuple[str, str]] = set()
         self.rule_owners: dict[str, ModuleInstance] = {}
         self.requests: list[dict[str, str]] = []
-        self.transport: dict[str, Any] = {"importing": False, "registered": []}
+        self.transport: dict[str, Any] = {"importing": False, "registered": [], "repositories": {}}
         workflow._contracts_assembly = self
 
     def include(self, *modules: str) -> None:
@@ -286,6 +286,8 @@ class WorkflowAssembly:
             selected = instance.repository.settings.get("rules", {}).get(instance.name, ["*"])
             default_target = self.workflow.default_target
             before = {rule.name for rule in self.workflow.rules}
+            self.transport["repositories"].update({str(repo.root): {"config": repo.config, "configfile": repo.configfile}
+                                                   for repo in self.resolver.repositories.values()})
             # Plain configuration data transports requests even through the
             # small WorkflowLike interface. The project config is referenced,
             # never recursively copied into each dependency's configuration.
@@ -309,7 +311,7 @@ class WorkflowAssembly:
                 if request.get("kind") == "directory":
                     self.resolver.request_module(request["producer"], owner=instance.repository)
                 else:
-                    self.resolver.resolve(instance, request["producer"], request["key"])
+                    self.resolver.resolve(instance, request["producer"], request["key"], kind=request.get("kind", "data"))
         self._check_rule_outputs()
         self._check_rule_cycles()
 

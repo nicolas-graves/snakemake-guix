@@ -61,6 +61,8 @@ from `ctx.config`. It identifies the owner and module and references the owner's
 effective config and an assembly-scoped request queue; it contains only
 serializable data. Project configs are referenced, never recursively copied
 through connections.
+References to already active projects retain their effective root settings,
+including invocation overrides, when a transitive connection points back to them.
 Snakemake reconstructs jobs by reexecuting the root, recreating the workflow's
 resolver and import closure. This is exercised by real Python `run:` jobs under
 Snakemake 9.27.0, including a second up-to-date run.
