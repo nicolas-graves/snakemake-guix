@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import errno
 import os
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, MutableMapping, Protocol
 
@@ -10,6 +11,15 @@ import yaml
 
 if TYPE_CHECKING:
     from .composition import ModuleInstance, RepositoryResolver
+
+
+# libyaml's loader when available (several times faster), the pure-Python one otherwise.
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_load(stream: Any) -> Any:
+    """``yaml.safe_load`` on the fastest safe loader of this PyYAML build."""
+    return yaml.load(stream, Loader=_SAFE_LOADER)
 
 
 @dataclass(frozen=True)
@@ -164,7 +174,7 @@ class ModuleContext:
         """The module's ``downloads.yaml``, one mapping per source key."""
 
         path = self.module_dir / "downloads.yaml"
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = _yaml_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
             raise ContractError(f"{path} must contain a mapping of source keys to mappings")
         return data
@@ -290,15 +300,30 @@ def modules_dir(repo_root: str | Path | None = None) -> Path:
 PYTHON_EXPORTS = "python"
 
 
-def _provides_file(module: str, repo_root: str | Path | None) -> tuple[Path, dict[str, Any]]:
-    path = modules_dir(repo_root) / module / "provides.yaml"
-    if not path.exists():
-        raise FileNotFoundError(f"{path} not found")
-    with path.open() as f:
-        data = yaml.safe_load(f) or {}
+@lru_cache(maxsize=1024)
+def _parse_provides(path: str, device: int, inode: int, mtime_ns: int, size: int) -> dict[str, Any]:
+    """The raw mapping of one provides.yaml, parsed once per file version.
+
+    The stat fields only key the cache. Errors raise and are never cached. The
+    result is shared: callers must not hand it out or mutate it.
+    """
+    with open(path) as f:
+        data = _yaml_load(f) or {}
     if not isinstance(data, dict):
         raise ContractError(f"{path} must contain a mapping of logical keys to relative paths")
-    return path, data
+    return data
+
+
+def _provides_file(module: str, repo_root: str | Path | None) -> tuple[Path, dict[str, Any]]:
+    """The provides.yaml path and its parsed mapping, which is shared: copy before returning it."""
+    path = modules_dir(repo_root) / module / "provides.yaml"
+    try:
+        status = os.stat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            raise FileNotFoundError(f"{path} not found") from None
+        raise
+    return path, _parse_provides(str(path), status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size)
 
 
 def _string_mapping(path: Path, data: Any, what: str) -> dict[str, str]:
@@ -323,7 +348,7 @@ def load_python_exports(module: str, repo_root: str | Path | None = None) -> dic
     wrong = [name for name, file in exports.items() if Path(file).name != f"{name}.py"]
     if wrong:
         raise ContractError(f"{path}: an export must be the file <name>.py: {wrong}")
-    return exports
+    return dict(exports)
 
 
 def python_export(module: str, name: str, repo_root: str | Path | None = None) -> Path:

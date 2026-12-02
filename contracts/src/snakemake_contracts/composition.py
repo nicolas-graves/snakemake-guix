@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from .contracts import ContractError, load_provides, load_python_exports, mangle
+from .contracts import ContractError, _yaml_load, load_provides, load_python_exports, mangle
 
 CONTEXT_KEY = "__contracts__"
 
@@ -25,7 +25,7 @@ def absolute(path: str | Path, base: Path) -> Path:
 
 def mapping_file(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.safe_load(path.read_text()) or {}
+        data = _yaml_load(path.read_text()) or {}
     except yaml.YAMLError as exc:
         raise ContractError(f"{path}: invalid YAML") from exc
     if not isinstance(data, dict):
