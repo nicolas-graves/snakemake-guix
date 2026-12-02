@@ -12,10 +12,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from snakemake_contracts import contracts
 from snakemake_contracts.contracts import (
     ContractError,
     list_modules,
     load_provides,
+    load_python_exports,
     module_context,
     provides,
     validate_repo,
@@ -310,6 +312,82 @@ class ModuleContextTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "<name>.py"):
                 context.python("producer", "lookups")
             self.assertTrue(any("producer" in p for p in validate_repo(root)))
+
+
+class ProvidesCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        contracts._parse_provides.cache_clear()
+        self.addCleanup(contracts._parse_provides.cache_clear)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def provides_file(self, module: str, text: str) -> Path:
+        directory = self.root / "modules" / module
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "provides.yaml"
+        path.write_text(text)
+        return path
+
+    def test_each_provides_file_is_parsed_once(self) -> None:
+        for module in ("alpha", "beta"):
+            self.provides_file(module, "value: value.txt\npython:\n  lib: lib.py\n")
+        with mock.patch.object(contracts, "_yaml_load", wraps=contracts._yaml_load) as parse:
+            for _ in range(3):
+                for module in ("alpha", "beta"):
+                    load_provides(module, self.root)
+                    load_python_exports(module, self.root)
+                    provides(module, "value", self.root)
+        self.assertEqual(parse.call_count, 2)
+
+    def test_rewritten_or_deleted_file_is_read_again(self) -> None:
+        path = self.provides_file("alpha", "old: old.txt\n")
+        self.assertEqual(load_provides("alpha", self.root), {"old": "old.txt"})
+        before = path.stat()
+        path.write_text("new: new/file.txt\nmore: more.txt\n")
+        # Keep the old mtime moving forward by a full second so that a coarse
+        # filesystem clock cannot make the invalidation depend on timing.
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+        self.assertEqual(load_provides("alpha", self.root), {"new": "new/file.txt", "more": "more.txt"})
+        path.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "provides.yaml not found"):
+            load_provides("alpha", self.root)
+        with self.assertRaisesRegex(FileNotFoundError, "provides.yaml not found"):
+            load_python_exports("alpha", self.root)
+
+    def test_returned_mappings_are_never_shared(self) -> None:
+        self.provides_file("alpha", "value: value.txt\npython:\n  lib: lib.py\n")
+        outputs = load_provides("alpha", self.root)
+        exports = load_python_exports("alpha", self.root)
+        outputs["value"] = "changed.txt"
+        outputs["extra"] = "extra.txt"
+        exports["lib"] = "changed.py"
+        exports["extra"] = "extra.py"
+        self.assertEqual(load_provides("alpha", self.root), {"value": "value.txt"})
+        self.assertEqual(load_python_exports("alpha", self.root), {"lib": "lib.py"})
+
+    def test_errors_are_not_cached(self) -> None:
+        path = self.provides_file("alpha", "value: [unclosed\n")
+        for _ in range(2):
+            with self.assertRaises(Exception) as caught:
+                load_provides("alpha", self.root)
+            self.assertNotIsInstance(caught.exception, ContractError)
+        path.write_text("- not\n- a mapping\n")
+        before = path.stat()
+        for _ in range(2):
+            with self.assertRaisesRegex(ContractError, "must contain a mapping of logical keys"):
+                load_provides("alpha", self.root)
+        path.write_text("value: value.txt\n")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+        self.assertEqual(load_provides("alpha", self.root), {"value": "value.txt"})
+        # Content checks run on every call, from the cached raw mapping.
+        path.write_text("value: 1\npython:\n  lib: other.py\n")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2 * 10**9))
+        for _ in range(2):
+            with self.assertRaisesRegex(ContractError, "non-string keys/values"):
+                load_provides("alpha", self.root)
+            with self.assertRaisesRegex(ContractError, "an export must be the file <name>.py"):
+                load_python_exports("alpha", self.root)
 
 
 if __name__ == "__main__":
