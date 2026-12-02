@@ -6,12 +6,44 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, Callable, Iterable
 import unittest
 
 import yaml
 
-from snakemake_contracts import ContractError, RepositoryResolver
+from snakemake_contracts import ContractError, RepositoryResolver, WorkflowAssembly
+
+
+class FakeRule:
+    def __init__(self, name: str, output: Iterable[str], input: Iterable[str] = ()) -> None:
+        self.name = name
+        self.output = list(output)
+        self.input = list(input)
+
+
+Script = Callable[[dict[str, Any]], list[FakeRule]]
+
+
+class FakeModule:
+    def __init__(self, workflow: FakeWorkflow, namespace: str, config: dict[str, Any]) -> None:
+        self.workflow, self.namespace, self.config = workflow, namespace, config
+
+    def use_rules(self, selected: list[str], name_modifier: str) -> None:
+        for rule in self.workflow.scripted[self.namespace](self.config):
+            self.workflow.rules.append(FakeRule(name_modifier.replace("*", rule.name), rule.output, rule.input))
+
+
+class FakeWorkflow:
+    """The part of Snakemake's workflow used by WorkflowAssembly; modules append scripted rules."""
+
+    def __init__(self, scripted: dict[str, Script]) -> None:
+        self.scripted = scripted
+        self.rules: list[FakeRule] = []
+        self.modules: dict[str, FakeModule] = {}
+        self.default_target: str | None = None
+
+    def module(self, *, name: str, snakefile: str, config: dict[str, Any]) -> None:
+        self.modules[name] = FakeModule(self, name, config)
 
 
 class CompositionTests(unittest.TestCase):
@@ -170,6 +202,124 @@ class CompositionTests(unittest.TestCase):
         (self.base / "b/modules/same/out").symlink_to(self.base / "a/modules/same/out", target_is_directory=True)
         with self.assertRaisesRegex(ContractError, "overlapping output destinations"):
             resolver.resolve(a, "b::same", "value")
+
+    def assembly(self, scripted: dict[str, Script], **connections: str) -> tuple[WorkflowAssembly, FakeWorkflow]:
+        config = self.config("a", connections={name: {"path": f"../{name}"} for name in connections})
+        workflow = FakeWorkflow(scripted)
+        return WorkflowAssembly(workflow, self.base / "a", config), workflow
+
+    @staticmethod
+    def claims(path: str, claimed: dict[str, str]) -> Script:
+        """A module whose `build` rule claims <out>/<path>, recorded in `claimed`."""
+        def rules(module: dict[str, Any]) -> list[FakeRule]:
+            claimed[module["out"]] = str(Path(module["out"]) / path)
+            return [FakeRule("build", [claimed[module["out"]]])]
+        return rules
+
+    def shared_directory_claims(self) -> tuple[WorkflowAssembly, FakeWorkflow, dict[str, str]]:
+        """a::same and b::same claim one file through two different directory symlinks."""
+        self.module("a")
+        self.module("b")
+        shared = self.base / "shared"
+        shared.mkdir()
+        claimed: dict[str, str] = {}
+
+        def through(link: str) -> Script:
+            def rules(module: dict[str, Any]) -> list[FakeRule]:
+                out = Path(module["out"])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / link).symlink_to(shared, target_is_directory=True)
+                return self.claims(f"{link}/data.txt", claimed)(module)
+            return rules
+
+        assembly, workflow = self.assembly({"same": through("first"), "b__same": through("second")}, b="b")
+        return assembly, workflow, claimed
+
+    def test_collision_between_separate_includes_resolves_the_parent_directory(self) -> None:
+        assembly, workflow, claimed = self.shared_directory_claims()
+        assembly.include("same")
+        self.assertEqual(len(claimed), 1)
+        with self.assertRaises(ContractError) as caught:
+            assembly.include("b::same")
+        _, second = claimed.values()
+        self.assertEqual(str(caught.exception), f"output collision: ('a', 'same') (same_build) and "
+                                                f"('b', 'same') (b__same_build) claim {second}")
+
+    def test_unchecked_rules_are_kept_until_a_check_succeeds(self) -> None:
+        assembly, workflow, claimed = self.shared_directory_claims()
+        assembly.include("same")
+        with self.assertRaisesRegex(ContractError, "output collision"):
+            assembly.include("b::same")
+        self.assertEqual([rule.name for rule in assembly._unchecked], ["b__same_build"])
+        with self.assertRaisesRegex(ContractError, "output collision"):
+            assembly.include()
+        self.assertEqual([rule.name for rule in assembly._unchecked], ["b__same_build"])
+        # Once the claim is gone the pending rule is checked, then cleared.
+        workflow.rules[-1].output.clear()
+        assembly.include()
+        self.assertEqual(assembly._unchecked, [])
+
+    def test_symlinked_artifacts_to_one_source_are_not_a_collision(self) -> None:
+        self.module("a")
+        self.module("b")
+        source = self.base / "source.txt"
+        source.write_text("source")
+
+        def link(module: dict[str, Any]) -> list[FakeRule]:
+            out = Path(module["out"])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "value.txt").symlink_to(source)
+            return [FakeRule("build", [str(out / "value.txt")])]
+
+        assembly, _ = self.assembly({"same": link, "b__same": link}, b="b")
+        assembly.include("same")
+        assembly.include("b::same")
+        self.assertEqual(len(assembly._outputs), 2)
+
+    def test_same_owner_duplicates_urls_and_root_rules_are_not_collisions(self) -> None:
+        self.module("a")
+        self.module("b")
+        claimed: dict[str, str] = {}
+
+        def twice(module: dict[str, Any]) -> list[FakeRule]:
+            path = str(Path(module["out"]) / "x.txt")
+            claimed[module["out"]] = path
+            url = "https://example.org/data.csv"
+            return [FakeRule("first", [path, url]), FakeRule("second", [path, url])]
+
+        def root_claim(module: dict[str, Any]) -> list[FakeRule]:
+            return [FakeRule("build", [str(self.base / "a/root.txt"), "s3://bucket/data.csv"])]
+
+        assembly, workflow = self.assembly({"same": twice, "b__same": root_claim}, b="b")
+        workflow.rules.append(FakeRule("all", [str(self.base / "a/root.txt")]))
+        assembly.include("same")
+        workflow.rules.append(FakeRule("later", [str(self.base / "a/modules/same/out/x.txt")]))
+        assembly.include("b::same")
+        self.assertEqual(assembly._unchecked, [])
+        self.assertEqual(set(assembly.rule_owners), {"same_first", "same_second", "b__same_build"})
+
+    def test_incremental_checks_equal_a_full_rescan(self) -> None:
+        for name in ("a", "b", "c"):
+            self.module(name)
+        scripted: dict[str, Script] = {}
+        for namespace in ("same", "b__same", "c__same"):
+            def rules(module: dict[str, Any], namespace: str = namespace) -> list[FakeRule]:
+                out = Path(module["out"])
+                return [FakeRule(f"r{index}", [str(out / f"{index}.txt"), str(out / "nested" / f"{index}.txt")])
+                        for index in range(5)]
+            scripted[namespace] = rules
+        assembly, workflow = self.assembly(scripted, b="b", c="c")
+        for module in ("same", "b::same", "c::same"):
+            assembly.include(module)
+        full: dict[Path, tuple[tuple[str, str], str]] = {}
+        for rule in workflow.rules:
+            owner = assembly.rule_owners[rule.name]
+            for path in rule.output:
+                output = Path(path)
+                full[output.parent.resolve() / output.name] = owner.identity, rule.name
+        self.assertEqual(len(full), 30)
+        self.assertEqual({key: (owner.identity, name) for key, (owner, name) in assembly._outputs.items()}, full)
+        self.assertEqual(assembly._unchecked, [])
 
     @unittest.skipUnless(shutil.which("snakemake"), "Snakemake integration requires the Snakemake executable")
     def test_real_snakemake_transitive_build_and_job_reconstruction(self) -> None:
