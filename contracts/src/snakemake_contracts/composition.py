@@ -269,6 +269,9 @@ class WorkflowAssembly:
         self.resolver = RepositoryResolver(root, config, configfile=configfile)
         self.imported: set[tuple[str, str]] = set()
         self.rule_owners: dict[str, ModuleInstance] = {}
+        # Output claims of the rules checked so far, and the owned rules still to check.
+        self._outputs: dict[Path, tuple[ModuleInstance, str]] = {}
+        self._unchecked: list[Any] = []
         self.requests: list[dict[str, str]] = []
         self.transport: dict[str, Any] = {"importing": False, "registered": [], "repositories": {}}
         workflow._contracts_assembly = self
@@ -285,7 +288,8 @@ class WorkflowAssembly:
                                  config=instance.config)
             selected = instance.repository.settings.get("rules", {}).get(instance.name, ["*"])
             default_target = self.workflow.default_target
-            before = {rule.name for rule in self.workflow.rules}
+            # Rules are only ever appended to workflow.rules.
+            mark = len(list(self.workflow.rules))
             self.transport["repositories"].update({str(repo.root): {"config": repo.config, "configfile": repo.configfile}
                                                    for repo in self.resolver.repositories.values()})
             # Plain configuration data transports requests even through the
@@ -303,9 +307,9 @@ class WorkflowAssembly:
                 self.workflow.default_target = default_target
                 self.transport["importing"] = False
             self.transport["registered"].append(list(instance.identity))
-            for rule in self.workflow.rules:
-                if rule.name not in before:
-                    self.rule_owners[rule.name] = instance
+            for rule in list(self.workflow.rules)[mark:]:
+                self.rule_owners[rule.name] = instance
+                self._unchecked.append(rule)
             while self.requests:
                 request = self.requests.pop(0)
                 if request.get("kind") == "directory":
@@ -316,23 +320,32 @@ class WorkflowAssembly:
         self._check_rule_cycles()
 
     def _check_rule_outputs(self) -> None:
-        outputs: dict[Path, tuple[ModuleInstance, str]] = {}
-        for rule in self.workflow.rules:
-            owner = self.rule_owners.get(rule.name)
-            if owner is None:
+        # Only rules registered since the last successful check are examined, in
+        # registration order, against the claims of all earlier ones. A rule that
+        # raises stays unchecked, with the rules after it, until a check succeeds.
+        checked = 0
+        try:
+            for rule in self._unchecked:
+                owner = self.rule_owners.get(rule.name)
+                if owner is not None:
+                    self._claim_outputs(rule, owner)
+                checked += 1
+        finally:
+            del self._unchecked[:checked]
+
+    def _claim_outputs(self, rule: Any, owner: ModuleInstance) -> None:
+        for path in rule.output:
+            if str(path).startswith(("http://", "https://", "s3://")):
                 continue
-            for path in rule.output:
-                if str(path).startswith(("http://", "https://", "s3://")):
-                    continue
-                output = Path(str(path))
-                # Resolve the writable parent tree, not a symlink artifact's
-                # final component: distinct ln -sf outputs can expose one source.
-                physical = output.parent.resolve() / output.name
-                if physical in outputs and outputs[physical][0].identity != owner.identity:
-                    other, other_rule = outputs[physical]
-                    raise ContractError(f"output collision: {other.identity} ({other_rule}) and "
-                                        f"{owner.identity} ({rule.name}) claim {path}")
-                outputs[physical] = owner, rule.name
+            output = Path(str(path))
+            # Resolve the writable parent tree, not a symlink artifact's
+            # final component: distinct ln -sf outputs can expose one source.
+            physical = output.parent.resolve() / output.name
+            if physical in self._outputs and self._outputs[physical][0].identity != owner.identity:
+                other, other_rule = self._outputs[physical]
+                raise ContractError(f"output collision: {other.identity} ({other_rule}) and "
+                                    f"{owner.identity} ({rule.name}) claim {path}")
+            self._outputs[physical] = owner, rule.name
 
     def _check_rule_cycles(self) -> None:
         # Reciprocal module requests can connect different, acyclic rules.
