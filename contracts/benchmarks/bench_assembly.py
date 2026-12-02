@@ -132,7 +132,7 @@ def main() -> None:
         print(f"{function:24s} {seconds:8.3f} s cumulative {calls:8d} calls")
     for name, count in sorted(yaml_loads(stats).items()):
         print(f"{name:24s} {count:8d} calls from snakemake_contracts "
-              f"(one per file would be {args.modules + 1})")
+              f"(one per provides file would be {args.modules})")
     print(f"{'total (profiled)':24s} {stats.total_tt:8.3f} s")  # type: ignore[attr-defined]
 
 
