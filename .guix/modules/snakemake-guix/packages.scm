@@ -148,8 +148,8 @@ commands and support for highlighting embedded R code.")
 
 (define-public snakemake
   ;; Snakemake 10 is not released yet; this follows upstream main.
-  (let ((commit "459b40235b50bd3abb897e95ac69363544d12821")
-        (revision "3"))
+  (let ((commit "87e7e2ada669064930aaf59b4cbc0700db2e1344")
+        (revision "4"))
     ((package-input-rewriting/spec
       `(("python-snakemake-interface-software-deployment-plugins" .
          ,(const python-snakemake-interface-software-deployment-plugins))))
@@ -165,11 +165,10 @@ commands and support for highlighting embedded R code.")
                  (commit commit)))
           (file-name (git-file-name name version))
           (sha256
-           (base32 "1k4d07y4sczvw9998h2zkc96ngiy8fm383c6jlgc9kyyzkkdmf63"))
+           (base32 "1aa4829ji0sqd1a5kjk0bwywzgnq567nk3ya0kwbwyh5czca4wa0"))
           (patches
            (snakemake-guix-patches "snakemake-4009.patch"
-                                   "snakemake-allow-without-conda.patch"
-                                   "snakemake-runtime-dependencies-without-uv.patch"))))
+                                   "snakemake-allow-without-conda.patch"))))
        (arguments
         (substitute-keyword-arguments (package-arguments guix:snakemake)
           ((#:phases phases)
