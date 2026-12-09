@@ -1,0 +1,28 @@
+From 8e2c1fb4d9a528227804f02f6999edadbbb81726 Mon Sep 17 00:00:00 2001
+From: Nicolas Graves <ngraves@ngraves.fr>
+Date: Wed, 9 Dec 2026 12:39:29 +0100
+Subject: [PATCH] fix: only run uv when runtime packages are requested
+
+RuntimeDependencyManager.deploy_packages listed the current environment
+with `uv pip list` even when neither --with-pkgs nor --workflow-with-pkgs
+was given.  Since the API calls it unconditionally, this made uv a hard
+runtime requirement of every API user.
+---
+ src/snakemake/runtime_dependencies.py | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/snakemake/runtime_dependencies.py b/src/snakemake/runtime_dependencies.py
+index 88ea4e00..971b6965 100644
+--- a/src/snakemake/runtime_dependencies.py
++++ b/src/snakemake/runtime_dependencies.py
+@@ -95,6 +95,10 @@ class RuntimeDependencyManager:
+             )
+ 
+     def deploy_packages(self) -> None:
++        if not any(self._packages.values()):
++            # Nothing requested: do not require uv.
++            return
++
+         # retrieve packages from current environment (e.g. snakemake)
+         prior_env_packages = set(self.get_packages_in_current_env())
+ 

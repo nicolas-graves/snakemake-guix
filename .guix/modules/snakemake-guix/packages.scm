@@ -105,21 +105,6 @@ for Snakemake's rule blocks, as well as an interface for running Snakemake
 commands and support for highlighting embedded R code.")
       (license license:gpl3+))))
 
-(define-public python-snakemake-interface-common
-  (package/inherit guix:python-snakemake-interface-common
-    (name "python-snakemake-interface-common")
-    (version "1.23.1")
-    (source
-     (origin
-       (method git-fetch)
-       (uri (git-reference
-              (url (string-append "https://github.com/snakemake/"
-                                  "snakemake-interface-common"))
-              (commit (string-append "v" version))))
-       (file-name (git-file-name name version))
-       (sha256
-        (base32 "0pda0qcwg5gcbhpff5ax69m8yhkcf01m9c4dcprp99mg424xabl5"))))))
-
 (define-public python-snakemake-interface-report-plugins
   (package/inherit guix:python-snakemake-interface-report-plugins
     (name "python-snakemake-interface-report-plugins")
@@ -134,36 +119,43 @@ commands and support for highlighting embedded R code.")
        (file-name (git-file-name name version))
        (sha256
         (base32 "0rkbviqaxxc9lajf5rj06xh9acpxkzfsd0v20i9mcjj4wlry0wqf"))))
-    (propagated-inputs (list python-snakemake-interface-common))))
+    (propagated-inputs (list guix:python-snakemake-interface-common))))
 
 (define-public python-snakemake-interface-software-deployment-plugins
-  ((package-input-rewriting/spec
-    `(("python-snakemake-interface-common" .
-       ,(const python-snakemake-interface-common))))
-   (package/inherit guix:python-snakemake-interface-software-deployment-plugins
-     (name "python-snakemake-interface-software-deployment-plugins")
-     (version "0.19.1")
-     (source
-      (origin
-        (method git-fetch)
-        (uri (git-reference
-               (url (string-append "https://github.com/snakemake/"
-                                   "snakemake-interface-software-deployment-plugins"))
-               (commit (string-append "v" version))))
-        (file-name (git-file-name name version))
-        (sha256
-         (base32 "0axs0f75kgl5bjnszl0dcz1pnxnfl1vihsjwc89ra2l7gfdx9757")))))))
+  (package/inherit guix:python-snakemake-interface-software-deployment-plugins
+    (name "python-snakemake-interface-software-deployment-plugins")
+    (version "0.21.5")
+    (source
+     (origin
+       (method git-fetch)
+       (uri (git-reference
+              (url (string-append "https://github.com/snakemake/"
+                                  "snakemake-interface-software-deployment-plugins"))
+              (commit (string-append "v" version))))
+       (file-name (git-file-name name version))
+       (sha256
+        (base32 "16dpgki7n7bzi7ywc4n3pxz95gwqvw56f8ccigd05h8h9i7xv5am"))))))
+
+(define-public python-flufl-lock-10
+  (package/inherit python-flufl-lock
+    (version "10.0.0")
+    (source
+     (origin
+       (method url-fetch)
+       (uri (pypi-uri "flufl_lock" version))
+       (sha256
+        (base32 "0rs2bbasaniwr7fzcnzc0lg4af6y5llsq95217p06yw20bnmqhjc"))))))
 
 (define-public snakemake
-  ;; Commit merging branch feat/software-deployment-plugins
-  (let ((commit "91763d644db0a6051c40014fa8ffad340f7d39a0")
-        (revision "2"))
+  ;; Snakemake 10 is not released yet; this follows upstream main.
+  (let ((commit "459b40235b50bd3abb897e95ac69363544d12821")
+        (revision "3"))
     ((package-input-rewriting/spec
-      `(("python-snakemake-interface-common" .
-         ,(const python-snakemake-interface-common))))
+      `(("python-snakemake-interface-software-deployment-plugins" .
+         ,(const python-snakemake-interface-software-deployment-plugins))))
      (package/inherit guix:snakemake
        (name "snakemake")
-       ;; Version of last common commit with master branch
+       ;; Version of the last tag on main.
        (version (git-version "9.27.0" revision commit))
        (source
         (origin
@@ -173,17 +165,25 @@ commands and support for highlighting embedded R code.")
                  (commit commit)))
           (file-name (git-file-name name version))
           (sha256
-           (base32 "0iby47d69m69gd3kdqnds25dws5jir4459w0gmyihd7665805vv8"))
+           (base32 "1k4d07y4sczvw9998h2zkc96ngiy8fm383c6jlgc9kyyzkkdmf63"))
           (patches
            (snakemake-guix-patches "snakemake-4009.patch"
                                    "snakemake-allow-without-conda.patch"
-                                   "snakemake-record-software-structured.patch"))))
+                                   "snakemake-runtime-dependencies-without-uv.patch"))))
+       (arguments
+        (substitute-keyword-arguments (package-arguments guix:snakemake)
+          ((#:phases phases)
+           #~(modify-phases #$phases
+               (replace 'relax-requirements
+                 (lambda _
+                   (substitute* "pyproject.toml"
+                     ;; uv is only run as an executable, by --with-pkgs.
+                     (("\"uv[^\"]*\",") ""))))))))
        (propagated-inputs
         (modify-inputs (package-propagated-inputs guix:snakemake)
+          (prepend python-flufl-lock-10)
           (replace "python-snakemake-interface-report-plugins"
-            python-snakemake-interface-report-plugins)
-          (replace "python-snakemake-interface-software-deployment-plugins"
-            python-snakemake-interface-software-deployment-plugins)))
+            python-snakemake-interface-report-plugins)))
        (native-inputs
         (modify-inputs (package-native-inputs guix:snakemake)
           (append python-pytest
@@ -283,7 +283,7 @@ inputs, outputs, and parameters into script command-line arguments.")))
            rsync
            snakemake
            guix:python-snakemake-interface-executor-plugins
-           python-snakemake-interface-common
+           guix:python-snakemake-interface-common
            python-snakemake-software-deployment-plugin-guix))
     (home-page "https://github.com/nicolas-graves/snakemake-guix")
     (synopsis "Execute Snakemake jobs over SSH with immutable Guix profiles")
@@ -389,7 +389,7 @@ Parquet datasets into PostgreSQL or DuckDB tables incrementally.")
             (lambda _ (chdir "workflow/sql_storage_plugin"))))))
     (native-inputs (list python-setuptools snakemake))
     (propagated-inputs
-     (list python-snakemake-interface-common
+     (list guix:python-snakemake-interface-common
            python-sqlsink
            guix:python-snakemake-interface-storage-plugins))
     (home-page "https://github.com/nicolas-graves/snakemake-storage-plugin-sqlsink")
@@ -418,7 +418,7 @@ outputs, backed by the sqlsink library.")
     (propagated-inputs
      (list python-boto3
            python-botocore
-           python-snakemake-interface-common
+           guix:python-snakemake-interface-common
            guix:python-snakemake-interface-storage-plugins))
     (home-page "https://github.com/snakemake/snakemake-storage-plugin-s3")
     (synopsis "Snakemake storage plugin for S3 compatible object storage")
@@ -452,7 +452,7 @@ boto3.")
     ;; the SVG test is skipped without graphviz.
     (native-inputs (list git-minimal python-pytest python-setuptools snakemake))
     (propagated-inputs
-     (list python-snakemake-interface-common
+     (list guix:python-snakemake-interface-common
            python-snakemake-interface-report-plugins))
     (home-page "https://github.com/nicolas-graves/snakemake-report-plugin-forge-dag")
     (synopsis "Snakemake report plugin linking DAG nodes to rule sources")
