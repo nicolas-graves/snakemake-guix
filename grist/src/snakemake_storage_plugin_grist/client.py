@@ -1,0 +1,109 @@
+"""Grist REST client: records GET, columns GET, records PUT.
+
+The HTTP session is injectable: anything with
+``request(method, url, headers=..., params=..., json=..., timeout=...)``
+returning an object with ``status_code``, ``json()`` and ``text`` will do.
+The API key is only ever sent in the ``Authorization: Bearer`` header; it
+never appears in a URL, a log line or an exception message.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable, Optional
+from urllib.parse import quote
+
+KEY_SETTING = "api_key (SNAKEMAKE_STORAGE_GRIST_API_KEY)"
+
+
+class GristError(Exception):
+    pass
+
+
+class GristUnreachable(GristError):
+    pass
+
+
+class GristClient:
+    def __init__(
+        self,
+        url: str,
+        api_key: Optional[str] = None,
+        session: Any = None,
+        timeout: float = 60.0,
+        retries: int = 5,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.base = url.rstrip("/")
+        self._api_key = api_key
+        if session is None:
+            import requests
+
+            session = requests.Session()
+        self.session = session
+        self.timeout = timeout
+        self.retries = retries
+        self.sleep = sleep
+
+    def __repr__(self) -> str:  # never show the key
+        return f"GristClient({self.base!r})"
+
+    def _url(self, doc: str, table: str, what: str) -> str:
+        return f"{self.base}/api/docs/{quote(doc, safe='')}/tables/{quote(table, safe='')}/{what}"
+
+    def _request(self, method: str, doc: str, table: str, what: str, *, params=None, body=None):
+        headers = {"Accept": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        url = self._url(doc, table, what)
+        where = f"{method} {what} of {doc}/{table}"
+        delay = 1.0
+        for attempt in range(self.retries + 1):
+            try:
+                response = self.session.request(
+                    method, url, headers=headers, params=params, json=body, timeout=self.timeout
+                )
+            except Exception as e:  # connection refused, DNS, timeout...
+                # The exception text may quote the request; keep only its type.
+                raise GristUnreachable(f"Grist at {self.base} unreachable ({where}): {type(e).__name__}") from None
+            status = response.status_code
+            if status == 429 and attempt < self.retries:
+                self.sleep(delay)
+                delay *= 2
+                continue
+            if status in (401, 403):
+                raise GristError(
+                    f"Grist refused {where} (HTTP {status}): check the document's access and the {KEY_SETTING} setting"
+                )
+            if status == 404:
+                raise GristError(f"Grist found no document {doc!r} or table {table!r} ({where}, HTTP 404)")
+            if status in (502, 503, 504):
+                raise GristUnreachable(f"Grist at {self.base} unavailable ({where}, HTTP {status})")
+            if status >= 400:
+                raise GristError(f"Grist failed {where} (HTTP {status}): {_short(response)}")
+            return response.json() if method == "GET" else None
+        raise GristError(f"Grist kept rate-limiting {where} (HTTP 429 after {self.retries} retries)")
+
+    def get_records(self, doc: str, table: str) -> list[dict]:
+        return self._request("GET", doc, table, "records")["records"]
+
+    def get_columns(self, doc: str, table: str) -> dict[str, str]:
+        """Column id -> Grist type (``Int``, ``Text``, ``Ref:T``...)."""
+        columns = self._request("GET", doc, table, "columns")["columns"]
+        return {c["id"]: c.get("fields", {}).get("type", "Any") for c in columns}
+
+    def put_records(self, doc: str, table: str, records: list[dict], *, noadd: bool = False) -> None:
+        params = {"noparse": "true"}
+        if noadd:
+            params["noadd"] = "true"
+        self._request("PUT", doc, table, "records", params=params, body={"records": records})
+
+
+def _short(response: Any) -> str:
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and "error" in payload:
+            return str(payload["error"])[:300]
+    except Exception:
+        pass
+    return str(getattr(response, "text", ""))[:300]

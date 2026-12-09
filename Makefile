@@ -13,6 +13,7 @@ install:
 test:
 	pytest -q deployment/tests
 	pytest -q -c executor/pyproject.toml executor/tests
+	pytest -q -c grist/pyproject.toml grist/tests
 
 development-shell:
 	guix shell -D --file=guix.scm

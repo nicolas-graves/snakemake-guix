@@ -13,6 +13,9 @@ plugin, and two executors:
   and persistence metadata on the local controller.
 - [`openstack/`](openstack/) — `snakemake-executor-plugin-guix-openstack`,
   which provisions temporary OpenStack workers and uses guix-ssh for job execution.
+- [`grist/`](grist/) — `snakemake-storage-plugin-grist`, which uses Grist tables
+  as snapshot inputs and upsert outputs, for tables shared between a pipeline and
+  the people who edit them in the browser.
 
 The channel package `snakemake-guix-remote-execution` installs the patched
 Snakemake build, the Guix deployment plugin, and both executors together.
