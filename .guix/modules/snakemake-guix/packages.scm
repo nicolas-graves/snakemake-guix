@@ -20,6 +20,7 @@
   #:use-module (gnu packages package-management)
   #:use-module (gnu packages python)
   #:use-module (gnu packages python-build)
+  #:use-module (gnu packages python-web)
   #:use-module (gnu packages python-xyz)
   #:use-module ((gnu packages python-science) #:prefix guix:)
   #:use-module (gnu packages rsync)
@@ -425,6 +426,44 @@ outputs, backed by the sqlsink library.")
 inputs and outputs in Amazon S3 or any S3 compatible object store, through
 boto3.")
     (license license:expat)))
+
+(define-public python-snakemake-storage-plugin-grist
+  (package
+    (name "python-snakemake-storage-plugin-grist")
+    (version "0.1.0")
+    (source
+     (origin
+       (method git-fetch)
+       (uri (git-reference
+              (url "https://github.com/nicolas-graves/snakemake-guix")
+              (commit (string-append "snakemake-storage-plugin-grist-" version))))
+       (file-name (git-file-name name version))
+       (sha256
+        (base32 "1q92d0i046qxx96b7v594v0j58s8gn6zvm5dmjmznh71i09rqrck"))))
+    (build-system pyproject-build-system)
+    (arguments
+     (list
+      #:phases
+      #~(modify-phases %standard-phases
+          (add-after 'unpack 'enter-grist-source
+            (lambda _ (chdir "grist")))
+          (add-before 'check 'set-home
+            ;; Snakemake creates its source cache under $HOME.
+            (lambda _ (setenv "HOME" "/tmp"))))))
+    ;; The Snakemake-level test runs snakemake against a fake Grist on a
+    ;; local http.server thread: no network is needed.
+    (native-inputs (list python-hatchling python-pytest snakemake))
+    (propagated-inputs
+     (list guix:python-snakemake-interface-common
+           guix:python-snakemake-interface-storage-plugins
+           python-requests))
+    (home-page "https://github.com/nicolas-graves/snakemake-guix")
+    (synopsis "Snakemake storage plugin using Grist tables")
+    (description "This Snakemake storage plugin uses a Grist table as a
+snapshot input of chosen columns, whose modification time only moves when their
+content changes, and as an upsert output of chosen columns, which never deletes
+rows and refuses to change frozen columns on rows another owner has filled.")
+    (license license:gpl3+)))
 
 (define-public python-snakemake-report-plugin-forge-dag
   (package
