@@ -36,11 +36,39 @@ rule push:
     ...
 ```
 
-Run it with the key in the environment, never on the command line or in the config:
+The key never goes on the command line or in the config. Either point the plugin at a section of a SOPS document,
+like sqlsink's `credentials`:
+
+```python
+workflow.storage_registry.register_storage(
+    provider="grist", tag="grist", url="https://grist.numerique.gouv.fr",
+    credentials="secrets/operator.sops.yaml#grist",   # the section holds `api_key: ...`
+)
+```
+
+or export it, which takes precedence over the reference:
 
 ```sh
 SNAKEMAKE_STORAGE_GRIST_API_KEY="$(passage show grist/api_key)" snakemake grist_all
 ```
+
+## Credentials reference
+
+`credentials` (or `SNAKEMAKE_STORAGE_GRIST_CREDENTIALS`) is `PATH#key.subkey`: the section of a SOPS document that
+holds `api_key`.
+
+- It is resolved **at the first request only**. A run that never talks to Grist (a dry run of a target without Grist
+  objects, `snakemake -l`) needs neither sops, nor its age identity, nor the network.
+- `sops --decrypt --output-type json --extract '["key"]' PATH` decrypts only the first key of the section, into
+  memory. The binary is `$SNAKEMAKE_STORAGE_GRIST_SOPS`, default `sops` on PATH. Sops reads its age identity from its
+  own environment (`SOPS_AGE_KEY_FILE`, `SOPS_AGE_KEY_CMD`, ...). A plaintext file is refused (sops finds no
+  metadata).
+- One decryption per file, mtime and section, per process.
+- A relative `PATH` is relative to Snakemake's working directory.
+- Errors name the file and the section, never a value. A failed resolution is an error even with
+  `on_unreachable: assume-current`.
+- A rule that calls Grist itself gets the same key from the provider: keep the instance `register_storage` returns
+  and call `provider.api_key()` inside `run:`, never in params or config.
 
 ## Queries
 
@@ -108,12 +136,13 @@ is an error. CSV is not accepted.
 | Setting | Notes |
 | --- | --- |
 | `url` | Required, e.g. `https://grist.numerique.gouv.fr`. |
-| `api_key` | Read from `SNAKEMAKE_STORAGE_GRIST_API_KEY` only. Sent only in the `Authorization: Bearer` header; never logged, never in an exception message or the state. |
+| `api_key` | Read from `SNAKEMAKE_STORAGE_GRIST_API_KEY` only. Sent only in the `Authorization: Bearer` header; never logged, never in an exception message or the state. Takes precedence over `credentials`. |
+| `credentials` | `PATH#section` of a SOPS document whose section holds `api_key` (see above); `SNAKEMAKE_STORAGE_GRIST_CREDENTIALS`. Resolved at the first request. |
 | `on_unreachable` | `error` (default) or `assume-current`: a snapshot keeps its recorded time and an upsert reports that it exists. For dry runs only. |
 | `state_dir` | Default `.snakemake/storage-grist/`. |
 | `max_requests_per_second` | Default 2, per server. |
 
-- HTTP 401 or 403 gives an error naming the document and the `api_key` setting, without the key.
+- HTTP 401 or 403 gives an error naming the document and the `api_key` and `credentials` settings, without the key.
 - HTTP 429 is retried with exponential backoff, then fails.
 - A connection error or HTTP 502–504 counts as unreachable.
 
@@ -140,6 +169,9 @@ rule push:
     output: storage.grist(UPS)
     params: drift=lambda wc: drift(UPS, {"url": config["grist"]["url"]})
 ```
+
+The key is `api_key`, or `SNAKEMAKE_STORAGE_GRIST_API_KEY`, or the `credentials` reference (or
+`SNAKEMAKE_STORAGE_GRIST_CREDENTIALS`); it is resolved only when the query has a state entry.
 
 It sends only GET requests and always returns `"ok"` (a nonce would look like a change to Snakemake's params
 trigger). When the remote differs from the state, it deletes the query's state entry, so the object reads as missing

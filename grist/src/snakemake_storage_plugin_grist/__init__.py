@@ -20,6 +20,11 @@ While Snakemake builds the DAG (``exists()``, ``mtime()``, ``inventory()``)
 the plugin only sends GET requests, at most one records GET per table and
 build; the local state is written on local disk only.
 
+The key is the ``api_key`` setting, or else the ``api_key`` of a section of a
+SOPS document named by the ``credentials`` reference (``PATH#section``). The
+reference is resolved at the first request only: a run that never talks to
+Grist needs neither sops nor its age identity.
+
 Limits:
 - nothing transactional spans several storage objects;
 - Snakemake only rechecks a storage object's ``exists()`` for target jobs.
@@ -53,6 +58,7 @@ from snakemake_interface_storage_plugins.storage_provider import (
 
 from . import canon
 from .client import GristClient, GristError, GristUnreachable
+from .credentials import CredentialsError, load_api_key
 from .state import StateStore
 
 KINDS = ("snapshot", "upsert")
@@ -159,7 +165,18 @@ class StorageProviderSettings(StorageProviderSettingsBase):
     api_key: Optional[str] = field(
         default=None,
         metadata={
-            "help": "Grist API key. Read from SNAKEMAKE_STORAGE_GRIST_API_KEY; never logged.",
+            "help": "Grist API key. Read from SNAKEMAKE_STORAGE_GRIST_API_KEY; never logged. "
+            "Takes precedence over credentials.",
+            "env_var": True,
+            "required": False,
+        },
+    )
+    credentials: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Reference PATH#section to a SOPS document whose section holds api_key, decrypted with "
+            "sops ($SNAKEMAKE_STORAGE_GRIST_SOPS, default sops) at the first request only. "
+            "Read from SNAKEMAKE_STORAGE_GRIST_CREDENTIALS.",
             "env_var": True,
             "required": False,
         },
@@ -185,7 +202,7 @@ class StorageProvider(StorageProviderBase):
             raise WorkflowError(
                 f"on_unreachable must be one of {ON_UNREACHABLE}, not {self.settings.on_unreachable!r}"
             )
-        self.client = GristClient(self.settings.url, self.settings.api_key)
+        self.client = GristClient(self.settings.url, lambda: resolve_api_key(self.settings))
         self.state = StateStore(self.settings.state_dir)
         # Planning cache: (doc, table) -> records, or None when unreachable.
         self._records: dict[tuple[str, str], Optional[list]] = {}
@@ -206,6 +223,14 @@ class StorageProvider(StorageProviderBase):
             except GristError as e:
                 raise WorkflowError(str(e)) from None
         return self._records[k]
+
+    def api_key(self) -> Optional[str]:
+        """The key the provider sends, resolved now if it was not yet; for rules
+        that call Grist themselves. Never put it in params, config or a log."""
+        try:
+            return self.client.api_key()
+        except GristError as e:
+            raise WorkflowError(str(e)) from None
 
     def invalidate(self, doc: str, table: str) -> None:
         self._records.pop((doc, table), None)
@@ -527,6 +552,17 @@ def _setting(settings: Any, name: str, default: Any = None) -> Any:
     return getattr(settings, name, default)
 
 
+def resolve_api_key(settings: Any) -> Optional[str]:
+    """``api_key`` (default: ``SNAKEMAKE_STORAGE_GRIST_API_KEY``) when set, else the ``api_key`` of the
+    ``credentials`` reference (default: ``SNAKEMAKE_STORAGE_GRIST_CREDENTIALS``), else None.
+    ``settings`` is a mapping or a settings object."""
+    api_key = _setting(settings, "api_key") or os.environ.get("SNAKEMAKE_STORAGE_GRIST_API_KEY")
+    if api_key:
+        return api_key
+    reference = _setting(settings, "credentials") or os.environ.get("SNAKEMAKE_STORAGE_GRIST_CREDENTIALS")
+    return load_api_key(reference) if reference else None
+
+
 def drift(query: str, settings: Any, *, local_prefix: Optional[str] = ".snakemake/storage/grist", session: Any = None) -> str:
     """Param-function helper: check a non-target object against Grist.
 
@@ -537,18 +573,18 @@ def drift(query: str, settings: Any, *, local_prefix: Optional[str] = ".snakemak
     look like a change on the next healthy run.
 
     ``settings`` is a mapping or object with ``url``, and optionally
-    ``api_key`` (default: ``SNAKEMAKE_STORAGE_GRIST_API_KEY``), ``state_dir``
-    and ``on_unreachable``.
+    ``api_key`` (default: ``SNAKEMAKE_STORAGE_GRIST_API_KEY``), ``credentials``
+    (default: ``SNAKEMAKE_STORAGE_GRIST_CREDENTIALS``), ``state_dir`` and
+    ``on_unreachable``. The key is resolved only when there is a state entry.
     """
     q = parse_query(query)
     url = _setting(settings, "url")
-    api_key = _setting(settings, "api_key") or os.environ.get("SNAKEMAKE_STORAGE_GRIST_API_KEY")
     state = StateStore(_setting(settings, "state_dir") or DEFAULT_STATE_DIR)
     entry = state.read(query)
     if entry is None:
         return "ok"
     try:
-        records = GristClient(url, api_key, session=session).get_records(q.doc, q.table)
+        records = GristClient(url, lambda: resolve_api_key(settings), session=session).get_records(q.doc, q.table)
     except GristUnreachable:
         if (_setting(settings, "on_unreachable") or "error") == "assume-current":
             return "ok"

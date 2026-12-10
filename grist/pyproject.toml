@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "snakemake-storage-plugin-grist"
-version = "0.1.0"
+version = "0.2.0"
 description = "Snakemake storage plugin using Grist tables as snapshot inputs and upsert outputs"
 readme = "README.md"
 requires-python = ">=3.11"

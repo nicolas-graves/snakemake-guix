@@ -4,16 +4,18 @@ The HTTP session is injectable: anything with
 ``request(method, url, headers=..., params=..., json=..., timeout=...)``
 returning an object with ``status_code``, ``json()`` and ``text`` will do.
 The API key is only ever sent in the ``Authorization: Bearer`` header; it
-never appears in a URL, a log line or an exception message.
+never appears in a URL, a log line or an exception message. It may be a
+zero-argument callable, called once, at the first request: a run that never
+talks to Grist never resolves it.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 from urllib.parse import quote
 
-KEY_SETTING = "api_key (SNAKEMAKE_STORAGE_GRIST_API_KEY)"
+KEY_SETTING = "api_key (SNAKEMAKE_STORAGE_GRIST_API_KEY) or credentials (SNAKEMAKE_STORAGE_GRIST_CREDENTIALS)"
 
 
 class GristError(Exception):
@@ -28,7 +30,7 @@ class GristClient:
     def __init__(
         self,
         url: str,
-        api_key: Optional[str] = None,
+        api_key: Union[str, Callable[[], Optional[str]], None] = None,
         session: Any = None,
         timeout: float = 60.0,
         retries: int = 5,
@@ -48,13 +50,20 @@ class GristClient:
     def __repr__(self) -> str:  # never show the key
         return f"GristClient({self.base!r})"
 
+    def api_key(self) -> Optional[str]:
+        """The key, resolved on first use when it was given as a callable."""
+        if callable(self._api_key):
+            self._api_key = self._api_key()
+        return self._api_key
+
     def _url(self, doc: str, table: str, what: str) -> str:
         return f"{self.base}/api/docs/{quote(doc, safe='')}/tables/{quote(table, safe='')}/{what}"
 
     def _request(self, method: str, doc: str, table: str, what: str, *, params=None, body=None):
         headers = {"Accept": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        api_key = self.api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         url = self._url(doc, table, what)
         where = f"{method} {what} of {doc}/{table}"
         delay = 1.0

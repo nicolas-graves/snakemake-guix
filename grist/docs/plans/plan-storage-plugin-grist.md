@@ -170,7 +170,8 @@ upsert/{doc}/{table}?key=ordre&cols=ordre,competence,activite,levier,contexte,Im
 | Setting | Notes |
 | --- | --- |
 | `url` | Required, for example `https://grist.numerique.gouv.fr`. |
-| `api_key` | `env_var=True`, so `SNAKEMAKE_STORAGE_GRIST_API_KEY`. Never logged. Never put in an exception message or the state file. |
+| `api_key` | `env_var=True`, so `SNAKEMAKE_STORAGE_GRIST_API_KEY`. Never logged. Never put in an exception message or the state file. Takes precedence over `credentials`. |
+| `credentials` (0.2.0) | `env_var=True`, so `SNAKEMAKE_STORAGE_GRIST_CREDENTIALS`. A reference `PATH#section` to a SOPS document whose section holds `api_key`, like sqlsink's `credentials`. Decrypted with `sops --extract` (`$SNAKEMAKE_STORAGE_GRIST_SOPS`, default `sops`), at the first request only, once per file, mtime and section. Errors name the file and section, never a value. |
 | `on_unreachable` | `error` (default) or `assume-current`. With `assume-current`, a snapshot keeps its recorded `since` and an upsert reports that it exists. It is for dry runs only. |
 | `state_dir` | Default `.snakemake/storage-grist/`. |
 | `max_requests_per_second` | Default 2. The quota of `grist.numerique.gouv.fr` is unknown, so the rate limiter is on. |
@@ -261,4 +262,7 @@ None of these need the network:
 - **The variable `GRIST_API_KEY`.** Should the plugin also read it as a fallback, or only the Snakemake variable?
   Proposed: only `SNAKEMAKE_STORAGE_GRIST_API_KEY`. That way there is one name, and the consumer's command line says
   which one.
+  Settled in 0.2.0 (2026-12-10): no `GRIST_API_KEY`. Besides the exported key, the plugin reads a SOPS reference
+  (`credentials`), so a consumer runs plain `snakemake grist_all` with the key kept in its encrypted secrets. The
+  reference is resolved lazily: a run that sends no request decrypts nothing.
 - **Attachments**, for the workbooks' diagrams. Only if a workbook trial needs them.

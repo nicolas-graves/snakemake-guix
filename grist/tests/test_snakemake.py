@@ -114,15 +114,21 @@ def workdir(tmp_path):
     return tmp_path
 
 
-def snakemake(workdir, url, *args, drift=False):
+def snakemake(workdir, url, *args, drift=False, env_extra=None):
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join([str(SRC), os.environ.get("PYTHONPATH", "")]),
         "SNAKEMAKE_STORAGE_GRIST_API_KEY": KEY,
     }
     # Keep the user's Snakemake profile and any other Grist key out of the test.
-    for name in ("SNAKEMAKE_PROFILE", "GRIST_API_KEY"):
+    for name in ("SNAKEMAKE_PROFILE", "GRIST_API_KEY", "SNAKEMAKE_STORAGE_GRIST_CREDENTIALS",
+                 "SNAKEMAKE_STORAGE_GRIST_SOPS"):
         env.pop(name, None)
+    for name, value in (env_extra or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
     cmd = [
         sys.executable, "-m", "snakemake", "grist_all", "--cores", "1",
         "--storage-grist-max-requests-per-second", "100", *args,
@@ -221,3 +227,29 @@ def test_through_snakemake(server, workdir, use_drift):
     wait()
     assert "Nothing to be done" in run()
     assert runs(workdir) == []
+
+
+def test_key_from_a_credentials_reference(server, workdir, tmp_path):
+    """No key exported: the key comes from a SOPS reference, through a fake sops that logs its calls."""
+    fake, url = server
+    log = tmp_path / "sops.log"
+    sops = tmp_path / "fake-sops"
+    sops.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"print(json.dumps({{'api_key': {KEY!r}}}))\n"
+    )
+    sops.chmod(0o755)
+    secret = tmp_path / "operator.sops.yaml"
+    secret.write_text("grist: {api_key: ENC[...]}\nsops: {version: 3.13.3}\n")
+    env = {
+        "SNAKEMAKE_STORAGE_GRIST_API_KEY": None,
+        "SNAKEMAKE_STORAGE_GRIST_CREDENTIALS": f"{secret}#grist",
+        "SNAKEMAKE_STORAGE_GRIST_SOPS": str(sops),
+    }
+    fake.get_only = True
+    snakemake(workdir, url, "-n", env_extra=env)
+    assert fake.log and set(fake.methods()) == {"GET"}
+    # One decryption per process.
+    assert log.read_text().splitlines() == [f"--decrypt --output-type json --extract [\"grist\"] {secret}"]
