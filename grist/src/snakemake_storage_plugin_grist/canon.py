@@ -152,3 +152,20 @@ def upsert_rows(
         fields = index.get(key_of(k))
         rows.append(project(fields, key, cols) if fields is not None else {key: k, "_absent": True})
     return rows
+
+
+def absent_drift(
+    index: Mapping[str, Mapping[str, Any]],
+    keys: Sequence[Any],
+    absent: Mapping[str, Any],
+) -> list[str]:
+    """The indexed keys outside ``keys`` whose row holds, in an ``absent``
+    column, a value other than the recorded one (someone ticked it by hand)."""
+    if not absent:
+        return []
+    inside = {key_of(k) for k in keys}
+    return sorted(
+        k
+        for k, fields in index.items()
+        if k not in inside and not all(values_equal(v, fields.get(c)) for c, v in absent.items())
+    )

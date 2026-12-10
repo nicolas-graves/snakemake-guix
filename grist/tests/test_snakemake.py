@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from conftest import DOC, KEY
-from fake_grist import FakeGrist, review_table
+from fake_grist import FakeGrist, classeur_table, review_table
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -114,7 +114,7 @@ def workdir(tmp_path):
     return tmp_path
 
 
-def snakemake(workdir, url, *args, drift=False, env_extra=None):
+def snakemake(workdir, url, *args, drift=False, env_extra=None, target="grist_all"):
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join([str(SRC), os.environ.get("PYTHONPATH", "")]),
@@ -130,7 +130,7 @@ def snakemake(workdir, url, *args, drift=False, env_extra=None):
         else:
             env[name] = value
     cmd = [
-        sys.executable, "-m", "snakemake", "grist_all", "--cores", "1",
+        sys.executable, "-m", "snakemake", target, "--cores", "1",
         "--storage-grist-max-requests-per-second", "100", *args,
         "--config", f"url={url}", f"doc={DOC}", f"drift={'1' if drift else ''}",
     ]
@@ -253,3 +253,92 @@ def test_key_from_a_credentials_reference(server, workdir, tmp_path):
     assert fake.log and set(fake.methods()) == {"GET"}
     # One decryption per process.
     assert log.read_text().splitlines() == [f"--decrypt --output-type json --extract [\"grist\"] {secret}"]
+
+
+ABSENT_SNAKEFILE = r"""
+import json
+
+storage grist:
+    provider="grist",
+    url=config["url"],
+
+UPS = "upsert/{doc}/Classeur?key=Cle&cols=Cle,Valeur,Propose&guard=Avis&frozen=&absent=Propose:false"
+
+rule grist_classeur:
+    input:
+        storage.grist(UPS.format(doc=config["doc"])),
+
+rule push:
+    input:
+        "data/classeur.json",
+    output:
+        storage.grist(UPS.format(doc=config["doc"])),
+    run:
+        with open("runs.log", "a") as f:
+            f.write("push\n")
+        rows = [{**r, "Propose": True} for r in json.load(open(input[0]))]
+        with open(output[0], "w") as f:
+            json.dump({"rows": rows}, f)
+"""
+
+CLASSEUR_ROWS = [
+    {"Cle": "A1203 · STE → Vert", "Valeur": 1},
+    {"Cle": "brest||||", "Valeur": 2},
+    {"Cle": "inserjeunes|Apprentissage|TH5 X||", "Valeur": 3},
+]
+
+
+def test_absent_through_snakemake(tmp_path):
+    fake = FakeGrist(api_key=KEY)
+    fake.tables[(DOC, "Classeur")] = classeur_table([{"Cle": "", "Libelle": "exemple", "Propose": True}])
+    table = fake.tables[(DOC, "Classeur")]
+    url, stop = fake.serve()
+    (tmp_path / "Snakefile").write_text(ABSENT_SNAKEFILE)
+    (tmp_path / "data").mkdir()
+    data = tmp_path / "data" / "classeur.json"
+    propose = lambda: {r["fields"]["Cle"]: r["fields"]["Propose"] for r in table.rows}
+    run = lambda *a: snakemake(tmp_path, url, *a, target="grist_classeur")
+    try:
+        data.write_text(json.dumps(CLASSEUR_ROWS, ensure_ascii=False))
+        run()
+        assert runs(tmp_path) == ["push"]
+        assert propose() == {"": True, **{r["Cle"]: True for r in CLASSEUR_ROWS}}
+
+        # A build that drops a key marks it absent, and nothing else.
+        wait()
+        data.write_text(json.dumps(CLASSEUR_ROWS[:2], ensure_ascii=False))
+        puts = len(fake.puts)
+        run()
+        assert runs(tmp_path) == ["push"]
+        assert propose() == {"": True, "A1203 · STE → Vert": True, "brest||||": True,
+                             "inserjeunes|Apprentissage|TH5 X||": False}
+        assert [(p["params"].get("noadd"), p["body"]["records"]) for p in fake.puts[puts:]] == [
+            ("true", [{"require": {"Cle": "inserjeunes|Apprentissage|TH5 X||"}, "fields": {"Propose": False}}])
+        ]
+        wait()
+        assert "Nothing to be done" in run()
+        assert runs(tmp_path) == []
+
+        # Someone ticks the absent row by hand: exists() turns false and the push reruns.
+        wait()
+        (row,) = table.find(Cle="inserjeunes|Apprentissage|TH5 X||")
+        table.set(row["id"], Propose=True)
+        run()
+        assert runs(tmp_path) == ["push"]
+        assert propose()["inserjeunes|Apprentissage|TH5 X||"] is False
+        wait()
+        assert "Nothing to be done" in run()
+        assert runs(tmp_path) == []
+
+        # The key comes back: the normal upsert ticks it again.
+        wait()
+        data.write_text(json.dumps(CLASSEUR_ROWS, ensure_ascii=False))
+        run()
+        assert runs(tmp_path) == ["push"]
+        assert propose() == {"": True, **{r["Cle"]: True for r in CLASSEUR_ROWS}}
+        wait()
+        assert "Nothing to be done" in run()
+        assert runs(tmp_path) == []
+        assert "DELETE" not in fake.methods()
+    finally:
+        stop()

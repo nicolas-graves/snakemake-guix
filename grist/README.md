@@ -75,6 +75,7 @@ holds `api_key`.
 ```
 snapshot/{doc}/{table}?key=K&cols=A,B,C&nonempty=A,B
 upsert/{doc}/{table}?key=K&cols=K,A,B&guard=G,H&frozen=A
+upsert/{doc}/{table}?key=K&cols=K,A,Propose&guard=G&frozen=&absent=Propose:false
 ```
 
 - `doc` is the document's id or `urlId`. `table` and the columns are Grist ids, not labels.
@@ -93,7 +94,15 @@ upsert/{doc}/{table}?key=K&cols=K,A,B&guard=G,H&frozen=A
   - `guard` lists columns owned by someone else.
   - On a row where any `guard` column is filled, the upsert refuses to change a `frozen` column. The check runs on
     every row before anything is written, so one refused row means nothing is written.
-  - `frozen` is a subset of `cols`. Its default is every column in `cols` except the key.
+  - `frozen` is a subset of `cols`. Its default is every column in `cols` except the key; `frozen=` freezes
+    nothing.
+- `absent=Col:value[,Col:value…]` (upsert only, 0.3.0): marks the remote rows that the build dropped, instead of
+  deleting them (see below).
+  - Each `Col` is in `cols`, is not the key, is not given twice, and is not `frozen`. As `frozen` defaults to every
+    column but the key, a query with `absent` usually passes `frozen=` or an explicit list.
+  - `value` is `true`, `false`, `null`, a JSON number, or else a string taken as is (URL-encoded in the query, and
+    without `,`). It is coerced to the column's Grist type at push time; a Text or Choice column gets the
+    value as written (`Etat:12` sends `"12"`), except `null`.
 - Snakemake accepts the `?`, `&` and `,` in a query. The local copy lives at
   `{kind}/{doc}/{table}/{sha256(params)[:12]}.json`, so they never reach the file system.
 
@@ -122,14 +131,39 @@ is an error. CSV is not accepted.
   1. GETs the columns and the records, checks that every column of `cols` and `guard` exists, then runs the guard.
   2. Sends only the rows whose `cols` differ from the remote, with `PUT …/records?noparse=true`. Records are batched
      by their set of fields and by `_update_only`, at most 500 per request.
-  3. Never sends a column outside `cols`, and never sends DELETE. Remote rows missing from the local file are left
-     alone; their count is logged.
-  4. Records `{hash of the remote cols over the local keys, keys, since: now}` in the local state.
-- `exists()` is true when the remote `cols`, over the recorded keys, still hash to the recorded value. Editing a
-  pipeline-owned cell or deleting a row makes it false, and Snakemake reruns the push. Editing a person-owned column
-  does not.
+  3. With `absent`: every remote row with a non-empty key that is not in the local file gets each `absent` column
+     set to its value, when it differs. Only those columns are sent, with `noadd=true`, after the normal rows. A key
+     in the local file is never touched by `absent`, and rows with an empty key stay outside.
+  4. Never sends a column outside `cols`, and never sends DELETE. Without `absent`, remote rows missing from the
+     local file are left alone.
+  5. Logs the counts: rows added, changed, marked absent, brought back (a key whose remote row held the `absent`
+     values and that is local again), unchanged, and the other remote rows not in the local file.
+  6. Records `{hash of the remote cols over the local keys, keys, absent, since: now}` in the local state (`absent`
+     only when the query has it, in the columns' types).
+- `exists()` is true when the remote `cols`, over the recorded keys, still hash to the recorded value, and, with
+  `absent`, every remote row outside those keys still holds the recorded `absent` values. Editing a pipeline-owned
+  cell, deleting a row, or ticking an absent row by hand makes it false, and Snakemake reruns the push. Editing a
+  person-owned column does not.
 - `mtime()` is the recorded `since`.
 - `remove()` does nothing: Snakemake removes the outputs of a failed job, and that must not touch the table.
+
+### Example: marking the rows a build dropped
+
+A workbook keyed on a Text column `Cle`, whose reviewer owns `Avis`, `Etiquette_proposee` and `Commentaire`:
+
+```python
+UPS = ("upsert/DOC/Propositions?key=Cle&cols=Cle,Effectif,Part,Propose"
+       "&guard=Avis,Etiquette_proposee,Commentaire&frozen=&absent=Propose:false")
+
+rule push_propositions:
+    input: "data/propositions.json"
+    output: storage.grist(UPS)  # every row is written with "Propose": true
+```
+
+- A key that the build no longer produces keeps its row, its figures and the reviewer's answers; only `Propose`
+  is unticked.
+- A key that comes back is ticked again by the normal upsert, and counted as brought back.
+- Someone who ticks an unticked row by hand makes `exists()` false: the next run unticks it again.
 
 ## Settings
 

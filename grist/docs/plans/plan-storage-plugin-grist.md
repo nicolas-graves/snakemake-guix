@@ -1,6 +1,7 @@
 # Plan: `snakemake-storage-plugin-grist`
 
-Date: 2026-12-08. Status (2026-12-09): steps 1–5 built, as 0.1.0. Tests 1–7 pass; test 8 is not written. What test 7
+Date: 2026-12-08. Status (2026-12-11): steps 1–5 built, as 0.1.0; credentials in 0.2.0; step 8 (`absent=`) built
+as 0.3.0, not yet tagged nor packaged. Tests 1–7 pass, with step 8's extensions; test 8 is not written. What test 7
 showed:
 - Snakemake accepts `?`, `&` and `,` in queries.
 - With a no-output target such as `grist_all`, a pipeline-owned edit reruns the push without `drift()`.
@@ -255,6 +256,26 @@ None of these need the network:
 6. The consumer switches to `storage.grist(...)`, as in the consumer plan's steps. Then two runs against the real
    documents: the second must do nothing.
 7. Optional: the grist-oss test (8).
+8. **0.3.0, `absent=`** (2026-12-10; consumer: `projet-pouvoir-action`, `docs/plans/plan-grist-classeurs.md`,
+   decisions 7–8). A build that drops a key must mark its remote row, never delete it.
+   - Query: `absent=Col:value[,Col:value…]`, upsert only. `Col` is in `cols`, is not the key, and is not `frozen`
+     (a consumer with `absent=` usually passes `frozen=` empty). `value` is `true`, `false`, `null`, a number or a
+     string; it is coerced to the column's type at push time.
+   - Push: every remote row with a non-empty key that is not in the local file gets each `absent` column set to its
+     value, if it differs, with `noadd=true`. Nothing else of that row is sent. A local key is never touched by
+     `absent`. Rows with an empty key stay outside, local or remote.
+   - State: the entry also records `absent`. `exists()` and `drift()` are false when a remote row outside the
+     entry's keys holds a different value in an `absent` column (someone ticked it by hand). Planning stays GET-only.
+   - The log names the counts: rows added, rows changed, rows marked absent, rows brought back (a key that was
+     marked absent and is local again).
+   - Tests: test 3 is extended (absent rows get the value; a local key is never touched; empty keys are ignored;
+     GET-only planning); test 7 is extended (a build that drops a key marks it, and a second run idles; `exists()`
+     turns false when an absent row is ticked by hand); a Text key with « · » and « → » makes a byte-stable round
+     trip (snapshot, push, snapshot).
+   - Tag `snakemake-storage-plugin-grist-0.3.0`, then the Guix package.
+   - Status (2026-12-11): built and tested (no network), version 0.3.0 in `pyproject.toml`; the tag and the Guix
+     package remain. The absent values are recorded in the state entry already coerced, so `exists()` and `drift()`
+     need no columns GET. Entries without `absent` (0.2.0) still read.
 
 ## Open questions
 

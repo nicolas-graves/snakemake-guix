@@ -4,7 +4,7 @@ import logging
 import os
 
 import pytest
-from conftest import DOC, KEY, SNAP, UPS, Clock
+from conftest import CLASSEUR, DOC, KEY, SNAP, UPS, Clock
 from snakemake_interface_common.exceptions import WorkflowError
 
 import snakemake_storage_plugin_grist as plugin
@@ -51,6 +51,14 @@ def push(provider, rows, query=UPS):
         ("upsert/D/T?key=a&cols=a,b&guard=b", "both cols and guard"),
         ("upsert/D/T?key=a&cols=a,b&frozen=c", "frozen column(s) not in cols"),
         ("upsert/D/T?key=a&cols=b", "must include its key"),
+        ("snapshot/D/T?key=a&cols=b&absent=b:false", "upsert objects only"),
+        ("upsert/D/T?key=a&cols=a,b&frozen=&absent=c:false", "absent column(s) not in cols"),
+        ("upsert/D/T?key=a&cols=a,b&frozen=&absent=a:false", "absent cannot set the key"),
+        ("upsert/D/T?key=a&cols=a,b&absent=b:false", "absent column(s) frozen"),
+        ("upsert/D/T?key=a&cols=a,b,c&frozen=c&absent=c:false", "absent column(s) frozen"),
+        ("upsert/D/T?key=a&cols=a,b&frozen=&absent=b", "malformed absent"),
+        ("upsert/D/T?key=a&cols=a,b&frozen=&absent=:false", "malformed absent"),
+        ("upsert/D/T?key=a&cols=a,b&frozen=&absent=b:false,b:true", "absent column given twice"),
     ],
 )
 def test_invalid_queries(query, reason):
@@ -65,6 +73,20 @@ def test_query_defaults_and_wildcards():
     assert plugin.parse_query("snapshot/D/T?key=k&cols=a&nonempty=").nonempty == ()
     assert plugin.parse_query("upsert/D/T?key=k&cols=k,a,b").frozen == ("a", "b")
     assert plugin.StorageProvider.is_valid_query("snapshot/{doc}/T?key=k&cols=a").valid
+    assert plugin.parse_query("upsert/D/T?key=k&cols=k,a,b&frozen=").frozen == ()
+    assert plugin.parse_query("upsert/D/T?key=k&cols=k,a").absent == ()
+
+
+def test_absent_values():
+    q = plugin.parse_query(
+        "upsert/D/T?key=k&cols=k,a,b,c,d,e,f,g&frozen=g"
+        "&absent=a:true,b:false,c:null,d:12,e:-1.5,f:hors%20liste"
+    )
+    assert q.absent == (("a", True), ("b", False), ("c", None), ("d", 12), ("e", -1.5), ("f", "hors liste"))
+    # Only the first colon separates: the rest belongs to the value.
+    assert plugin.parse_query("upsert/D/T?key=k&cols=k,a&frozen=&absent=a:x:y").absent == (("a", "x:y"),)
+    assert plugin.parse_query("upsert/D/T?key=k&cols=k,a&frozen=&absent=a:True").absent == (("a", "True"),)
+    assert plugin.parse_query("upsert/D/T?key=k&cols=k,a&frozen=&absent=a:%20x%20").absent == (("a", "x"),)
 
 
 def test_local_suffix_is_safe():
@@ -231,6 +253,201 @@ def test_unchanged_rows_not_sent(make_provider, fake):
     assert fake.puts == []
     push(make_provider(), [{"ordre": 1, "competence": "a", "activite": "x2"}, {"ordre": 2, "competence": "b", "activite": "y"}])
     assert [len(p["body"]["records"]) for p in fake.puts] == [1]
+
+
+# -- 3b. upsert with absent= --
+
+
+def classeur(fake):
+    return fake.tables[(DOC, "Classeur")]
+
+
+def propose(fake):
+    """Cle -> Propose, over every row, the empty-key ones included."""
+    return {r["fields"]["Cle"]: r["fields"]["Propose"] for r in classeur(fake).rows}
+
+
+ROWS = [
+    {"Cle": "A1203 · STE → Vert", "Valeur": 1.5, "Libelle": "a", "Propose": True},
+    {"Cle": "B", "Valeur": 2, "Libelle": "b", "Propose": True},
+    {"Cle": "C", "Valeur": 3, "Libelle": "c", "Propose": True},
+]
+
+
+def test_absent_marks_dropped_rows(make_provider, fake, caplog):
+    caplog.set_level(logging.INFO)
+    push(make_provider(), ROWS, CLASSEUR)
+    assert propose(fake) == {"": True, "A1203 · STE → Vert": True, "B": True, "C": True}
+    # Someone adds a row by hand, ticked; another one, unticked.
+    classeur(fake).add({"Cle": "D", "Libelle": "à la main", "Propose": True})
+    classeur(fake).add({"Cle": "E", "Libelle": "à la main"})
+    fake.puts.clear()
+    caplog.clear()
+    # C is dropped; a local row with an empty key is ignored.
+    push(make_provider(), ROWS[:2] + [{"Cle": "", "Libelle": "vide", "Propose": True}], CLASSEUR)
+    assert propose(fake) == {"": True, "A1203 · STE → Vert": True, "B": True, "C": False, "D": False, "E": False}
+    (put,) = fake.puts
+    assert put["params"] == {"noparse": "true", "noadd": "true"}
+    assert put["body"]["records"] == [
+        {"require": {"Cle": "C"}, "fields": {"Propose": False}},
+        {"require": {"Cle": "D"}, "fields": {"Propose": False}},
+    ]
+    # Nothing else of those rows changed, and nothing was deleted.
+    assert classeur(fake).find(Cle="C")[0]["fields"]["Libelle"] == "c"
+    assert classeur(fake).find(Cle="")[0]["fields"]["Libelle"] == "exemple"
+    assert len(classeur(fake).rows) == 6
+    assert {m for m, _, _ in fake.log} <= {"GET", "PUT"}
+    assert "0 added, 0 changed, 2 marked absent, 0 brought back" in caplog.text
+    # A second push sends nothing.
+    fake.puts.clear()
+    push(make_provider(), ROWS[:2], CLASSEUR)
+    assert fake.puts == []
+    # C comes back: the normal upsert ticks it again.
+    caplog.clear()
+    push(make_provider(), ROWS, CLASSEUR)
+    assert propose(fake)["C"] is True
+    assert "0 added, 1 changed, 0 marked absent, 1 brought back" in caplog.text
+
+
+def test_absent_never_touches_a_local_key(make_provider, fake):
+    push(make_provider(), ROWS, CLASSEUR)
+    fake.puts.clear()
+    # The local file leaves Propose out of B: absent= does not apply to it.
+    rows = [ROWS[0], {"Cle": "B", "Valeur": 2, "Libelle": "b"}, {"Cle": "C", "Valeur": 3, "Libelle": "c", "Propose": False}]
+    push(make_provider(), rows, CLASSEUR)
+    assert propose(fake) == {"": True, "A1203 · STE → Vert": True, "B": True, "C": False}
+    # C's untick came from the local file, as a normal update.
+    (put,) = fake.puts
+    assert "noadd" not in put["params"]
+    assert put["body"]["records"] == [{"require": {"Cle": "C"}, "fields": {"Libelle": "c", "Propose": False, "Valeur": 3}}]
+
+
+def test_absent_coerced_and_batched(make_provider, fake):
+    query = f"upsert/{DOC}/Classeur?key=Cle&cols=Cle,Valeur,Libelle,Propose,Etat&frozen=Libelle&absent=Propose:false,Etat:hors%20liste,Valeur:0"
+    table = classeur(fake)
+    for i in range(1100):
+        table.add({"Cle": f"k{i:04}", "Libelle": "x", "Propose": True, "Etat": "", "Valeur": i % 2})
+    # Already absent-valued in Propose and Etat: only Valeur may change.
+    table.add({"Cle": "z", "Propose": False, "Etat": "hors liste", "Valeur": 0})
+    push(make_provider(), [{"Cle": "k0000", "Libelle": "x", "Propose": True}], query)
+    sizes = [len(p["body"]["records"]) for p in fake.puts]
+    assert sum(sizes) == 1099 and max(sizes) <= 500
+    for put in fake.puts:
+        assert put["params"].get("noadd") == "true"
+        assert len({tuple(sorted(r["fields"])) for r in put["body"]["records"]}) == 1
+    fields = {r["require"]["Cle"]: r["fields"] for p in fake.puts for r in p["body"]["records"]}
+    assert fields["k0001"] == {"Propose": False, "Etat": "hors liste", "Valeur": 0}
+    assert fields["k0002"] == {"Propose": False, "Etat": "hors liste"}
+    assert "z" not in fields and "k0000" not in fields
+    # "Valeur:0" is sent as a number, "Propose:false" as a bool.
+    assert all(type(f.get("Valeur", 0)) is int and f["Propose"] is False for f in fields.values())
+
+
+
+def test_absent_text_column_gets_the_text(make_provider, fake):
+    query = f"upsert/{DOC}/Classeur?key=Cle&cols=Cle,Libelle,Etat&frozen=&absent=Etat:1.50,Libelle:true"
+    classeur(fake).add({"Cle": "x", "Libelle": "a", "Etat": "b"})
+    push(make_provider(), [], query)
+    (put,) = fake.puts
+    assert put["body"]["records"] == [{"require": {"Cle": "x"}, "fields": {"Etat": "1.50", "Libelle": "true"}}]
+
+
+def test_absent_exists_and_drift(make_provider, fake, tmp_path):
+    provider = make_provider()
+    o = push(provider, ROWS, CLASSEUR)
+    push(make_provider(), ROWS[:2], CLASSEUR)
+    entry = provider.state.read(CLASSEUR)
+    assert entry["absent"] == {"Propose": False} and "C" not in entry["keys"]
+    assert obj(make_provider(), CLASSEUR).exists()
+    # An unticked row added by hand, or an edit to the empty-key row, is not drift.
+    classeur(fake).add({"Cle": "D"})
+    (example,) = classeur(fake).find(Cle="")
+    classeur(fake).set(example["id"], Propose=False)
+    assert obj(make_provider(), CLASSEUR).exists()
+    # Someone ticks the absent row C by hand.
+    (c,) = classeur(fake).find(Cle="C")
+    classeur(fake).set(c["id"], Propose=True)
+    assert not obj(make_provider(), CLASSEUR).exists()
+    settings = provider.settings
+    assert plugin.drift(CLASSEUR, settings, local_prefix=str(tmp_path / "local"), session=fake.session()) == "ok"
+    assert provider.state.read(CLASSEUR) is None and not o.local_path().exists()
+    # The push unticks it again.
+    push(make_provider(), ROWS[:2], CLASSEUR)
+    assert propose(fake)["C"] is False
+    assert obj(make_provider(), CLASSEUR).exists()
+    assert plugin.drift(CLASSEUR, settings, local_prefix=None, session=fake.session()) == "ok"
+    assert provider.state.read(CLASSEUR) is not None
+
+
+def test_absent_planning_is_get_only(make_provider, fake):
+    push(make_provider(), ROWS, CLASSEUR)
+    push(make_provider(), ROWS[:2], CLASSEUR)
+    fake.get_only = True
+    fake.log.clear()
+    provider = make_provider()
+    o = obj(provider, CLASSEUR)
+    assert o.exists()
+    o.mtime()
+    asyncio.run(o.inventory(Cache()))
+    (c,) = classeur(fake).find(Cle="C")
+    classeur(fake).set(c["id"], Propose=True)
+    assert not obj(make_provider(), CLASSEUR).exists()
+    assert plugin.drift(CLASSEUR, provider.settings, local_prefix=None, session=fake.session()) == "ok"
+    assert set(fake.methods()) == {"GET"}
+
+
+def test_state_without_absent_is_readable(make_provider, fake):
+    provider = make_provider()
+    push(provider, ROWS, CLASSEUR)
+    entry = provider.state.read(CLASSEUR)
+    del entry["absent"]
+    provider.state.write(CLASSEUR, entry)
+    assert obj(make_provider(), CLASSEUR).exists()
+    assert plugin.drift(CLASSEUR, provider.settings, local_prefix=None, session=fake.session()) == "ok"
+    assert provider.state.read(CLASSEUR) is not None
+    # A query without absent= writes no absent field.
+    push(provider, [{"ordre": 1, "competence": "a", "activite": "x"}])
+    assert "absent" not in provider.state.read(UPS)
+
+
+def test_text_key_round_trip(make_provider, fake, tmp_path):
+    """Keys with « · », « → », | and empty segments, over HTTP: push, snapshot,
+    push again (nothing sent), snapshot again (same bytes)."""
+    from snakemake_storage_plugin_grist.client import GristClient
+
+    url, stop = fake.serve()
+    try:
+        def provider():
+            p = make_provider()
+            p.client = GristClient(url, KEY, sleep=lambda s: None)
+            return p
+
+        rows = [
+            {"Cle": "A1203 · STE → Vert", "Valeur": 1.25, "Libelle": "Agent « d'entretien »", "Propose": True},
+            {"Cle": "inserjeunes|Apprentissage|BAC PRO|CI120853|120853", "Valeur": 3, "Libelle": "x", "Propose": True},
+            {"Cle": "brest||||", "Valeur": 0, "Libelle": "", "Propose": True},
+            {"Cle": "inserjeunes|Apprentissage|TH5 X||", "Valeur": None, "Libelle": "é", "Propose": True},
+        ]
+        snap = f"snapshot/{DOC}/Classeur?key=Cle&cols=Cle,Valeur,Libelle,Propose&nonempty="
+        push(provider(), rows, CLASSEUR)
+        assert len(fake.puts) == 1
+        s = obj(provider(), snap)
+        s.retrieve_object()
+        first = s.local_path().read_bytes()
+        state = provider().state.path(CLASSEUR).read_bytes()
+        assert [r["Cle"] for r in json.loads(first)["rows"]] == sorted(r["Cle"] for r in rows)
+        push(provider(), rows, CLASSEUR)
+        assert len(fake.puts) == 1
+        assert obj(provider(), CLASSEUR).exists()
+        s = obj(provider(), snap)
+        s.retrieve_object()
+        assert s.local_path().read_bytes() == first
+        assert provider().state.path(CLASSEUR).read_bytes() == state
+        # The snapshot's rows, pushed back as they are, send nothing either.
+        push(provider(), json.loads(first)["rows"], CLASSEUR)
+        assert len(fake.puts) == 1
+    finally:
+        stop()
 
 
 # -- 4. state --

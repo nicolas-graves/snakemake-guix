@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fake_grist import FakeGrist, review_table  # noqa: E402
+from fake_grist import FakeGrist, classeur_table, review_table  # noqa: E402
 
 import snakemake_storage_plugin_grist as plugin  # noqa: E402
 from snakemake_storage_plugin_grist.client import GristClient  # noqa: E402
@@ -37,6 +37,8 @@ def fake():
             {"ordre": 2, "competence": "b", "activite": "y"},
         ]
     )
+    # An example row with an empty key, ticked: outside every object.
+    g.tables[(DOC, "Classeur")] = classeur_table([{"Cle": "", "Libelle": "exemple", "Propose": True}])
     return g
 
 
@@ -59,3 +61,4 @@ def make_provider(tmp_path, fake):
 
 SNAP = f"snapshot/{DOC}/Revue?key=ordre&cols=Roles,S,Raison,Probleme,Modifie_le&nonempty=Roles,S,Raison"
 UPS = f"upsert/{DOC}/Revue?key=ordre&cols=ordre,competence,activite,Importe&guard=Roles,S,Raison&frozen=competence,activite"
+CLASSEUR = f"upsert/{DOC}/Classeur?key=Cle&cols=Cle,Valeur,Libelle,Propose&guard=Avis&frozen=&absent=Propose:false"

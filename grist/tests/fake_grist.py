@@ -196,3 +196,12 @@ def review_table(rows: list[dict] | None = None) -> Table:
         formulas={"Probleme": probleme},
         on_create={"Modifie_le": lambda: time.time()},
     )
+
+
+def classeur_table(rows: list[dict] | None = None) -> Table:
+    """A table shaped like a workbook's: a Text key, pipeline figures, the
+    pipeline's ``Propose`` tick and a reviewer's ``Avis``."""
+    return Table(
+        {"Cle": "Text", "Valeur": "Numeric", "Libelle": "Text", "Propose": "Bool", "Etat": "Text", "Avis": "Text"},
+        rows,
+    )

@@ -7,12 +7,13 @@ Two kinds of object, both keyed on one column of a Grist table:
         content of those columns changes (content hash kept in local state),
         never on the document's ``updatedAt``.
 
-    upsert/{doc}/{table}?key=K&cols=K,A,B&guard=G,H&frozen=A
+    upsert/{doc}/{table}?key=K&cols=K,A,B&guard=G,H&frozen=A&absent=B:false
         An output: the rule writes ``{"rows": [...]}`` to the local path and
         the plugin upserts only the rows that differ. It never deletes, never
         sends a column outside ``cols``, and refuses the whole push when a
         ``frozen`` column would change on a row where a ``guard`` column is
-        filled.
+        filled. With ``absent``, a remote row whose key is not in the local
+        file gets each listed column set to its value (``noadd``).
 
 Rows with an empty key (null, ``""`` or 0) are outside both kinds of object.
 
@@ -35,6 +36,7 @@ Limits:
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,11 +83,41 @@ class Query:
     nonempty: tuple[str, ...] = ()
     guard: tuple[str, ...] = ()
     frozen: tuple[str, ...] = ()
+    absent: tuple[tuple[str, Any], ...] = ()
+    # The values of absent= as written, for Text and Choice columns.
+    absent_text: tuple[tuple[str, str], ...] = ()
     params: str = ""
 
 
 def _split(value: str) -> tuple[str, ...]:
     return tuple(c for c in (s.strip() for s in value.split(",")) if c)
+
+
+_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+
+def _absent_value(text: str) -> Any:
+    """``true``, ``false``, ``null``, a JSON number, or else the text itself."""
+    if text in ("true", "false", "null"):
+        return {"true": True, "false": False, "null": None}[text]
+    if _NUMBER.fullmatch(text):
+        return json.loads(text)
+    return text
+
+
+def _parse_absent(value: str) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for item in (s.strip() for s in value.split(",")):
+        if not item:
+            continue
+        col, colon, text = item.partition(":")
+        col, text = col.strip(), text.strip()
+        if not colon or not col:
+            raise ValueError(f"malformed absent pair {item!r}, expected Col:value")
+        if any(c == col for c, _ in pairs):
+            raise ValueError(f"absent column given twice: {col}")
+        pairs.append((col, text))
+    return tuple(pairs)
 
 
 def parse_query(query: str) -> Query:
@@ -98,7 +130,7 @@ def parse_query(query: str) -> Query:
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}, expected one of {', '.join(KINDS)}")
     raw = parse_qs(params, keep_blank_values=True, strict_parsing=bool(params))
-    allowed = {"key", "cols", "nonempty", "guard", "frozen"}
+    allowed = {"key", "cols", "nonempty", "guard", "frozen", "absent"}
     unknown = set(raw) - allowed
     if unknown:
         raise ValueError(f"unknown parameter(s): {', '.join(sorted(unknown))}")
@@ -115,8 +147,8 @@ def parse_query(query: str) -> Query:
     if len(set(cols)) != len(cols):
         raise ValueError("a column is listed twice in cols")
     if kind == "snapshot":
-        if "guard" in args or "frozen" in args:
-            raise ValueError("guard and frozen apply to upsert objects only")
+        if "guard" in args or "frozen" in args or "absent" in args:
+            raise ValueError("guard, frozen and absent apply to upsert objects only")
         if "nonempty" in args:
             nonempty = _split(args["nonempty"])
         else:
@@ -140,7 +172,22 @@ def parse_query(query: str) -> Query:
     outside = [c for c in frozen if c not in cols]
     if outside:
         raise ValueError(f"frozen column(s) not in cols: {', '.join(outside)}")
-    return Query(kind, doc, table, key, cols, guard=guard, frozen=frozen, params=params)
+    absent_text = _parse_absent(args.get("absent", ""))
+    absent = tuple((c, _absent_value(t)) for c, t in absent_text)
+    outside = [c for c, _ in absent if c not in cols]
+    if outside:
+        raise ValueError(f"absent column(s) not in cols: {', '.join(outside)}")
+    if any(c == key for c, _ in absent):
+        raise ValueError(f"absent cannot set the key {key!r}")
+    both = [c for c, _ in absent if c in frozen]
+    if both:
+        raise ValueError(
+            f"absent column(s) frozen: {', '.join(both)} (frozen defaults to every column but the key; "
+            "pass frozen= explicitly)"
+        )
+    return Query(
+        kind, doc, table, key, cols, guard=guard, frozen=frozen, absent=absent, absent_text=absent_text, params=params
+    )
 
 
 def local_suffix_for(query: str) -> str:
@@ -372,6 +419,13 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
         q = self.q
         return canon.content_hash(q.key, q.cols, canon.upsert_rows(self._index(records), q.key, q.cols, keys))
 
+    def _upsert_current(self, records: list, entry: dict) -> bool:
+        """The remote matches the entry: same hash over its keys, and every row
+        outside them still holds the recorded ``absent`` values."""
+        if self._upsert_hash(records, entry["keys"]) != entry["hash"]:
+            return False
+        return not canon.absent_drift(self._index(records), entry["keys"], entry.get("absent") or {})
+
     def exists(self) -> bool:
         q = self.q
         if q.kind == "snapshot":
@@ -387,7 +441,7 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
         if records is None:
             return True
         check_columns(q, self._present_columns(records), self.doc_table, q.cols + q.guard)
-        return self._upsert_hash(records, entry["keys"]) == entry["hash"]
+        return self._upsert_current(records, entry)
 
     def mtime(self) -> float:
         q = self.q
@@ -497,8 +551,19 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
                 f"input in {', '.join(q.guard)}; nothing was written.\n  " + "\n  ".join(refused)
             )
 
+        # The values of absent=, in the columns' types: a Text or Choice
+        # column gets the text as written (but null stays null).
+        written = dict(q.absent_text)
+        absent = {
+            c: written[c] if v is not None and types[c] in ("Text", "Choice") else coerce(v, types[c])
+            for c, v in q.absent
+        }
+
+        def absent_valued(fields: dict) -> bool:
+            return bool(absent) and all(canon.values_equal(v, fields.get(c)) for c, v in absent.items())
+
         batches: dict[tuple, list] = {}
-        unchanged = skipped_new = 0
+        unchanged = skipped_new = added = changed = brought_back = 0
         for k, item in local.items():
             current = remote.get(k)
             fields = item["fields"]
@@ -508,16 +573,35 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
             if current is None and item["update_only"]:
                 skipped_new += 1
                 continue
+            if current is None:
+                added += 1
+            else:
+                changed += 1
+                if absent_valued(current) and not absent_valued({**current, **fields}):
+                    brought_back += 1
             send = {c: v for c, v in fields.items() if c != q.key}
             batch_key = (tuple(sorted(send)), item["update_only"])
             batches.setdefault(batch_key, []).append({"require": {q.key: fields[q.key]}, "fields": send})
 
+        # absent=: remote rows whose key is not in the local file. Only the
+        # absent columns that differ are sent, and never to a local key.
+        absent_batches: dict[tuple, list] = {}
+        outside = sorted((k for k in remote if k not in local), key=lambda k: canon.sort_key(remote[k][q.key]))
+        for k in outside if absent else ():
+            current = remote[k]
+            send = {c: v for c, v in absent.items() if not canon.values_equal(v, current.get(c))}
+            if send:
+                absent_batches.setdefault(tuple(sorted(send)), []).append({"require": {q.key: current[q.key]}, "fields": send})
+        marked = sum(len(v) for v in absent_batches.values())
+
         sent = 0
         try:
-            for (_, update_only), records_out in sorted(batches.items()):
+            requests_out = [(update_only, out) for (_, update_only), out in sorted(batches.items())]
+            requests_out += [(True, out) for _, out in sorted(absent_batches.items())]
+            for noadd, records_out in requests_out:
                 for start in range(0, len(records_out), BATCH_SIZE):
                     chunk = records_out[start : start + BATCH_SIZE]
-                    client.put_records(q.doc, q.table, chunk, noadd=update_only)
+                    client.put_records(q.doc, q.table, chunk, noadd=noadd)
                     sent += len(chunk)
             if sent:
                 records = client.get_records(q.doc, q.table)
@@ -525,17 +609,21 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
             raise WorkflowError(str(e)) from None
         finally:
             self.provider.invalidate(q.doc, q.table)
-        untouched = len(set(remote) - set(local))
-        logger.info(
-            f"grist: {self.doc_table}: {sent} row(s) sent, {unchanged} unchanged, "
-            f"{skipped_new} update-only row(s) absent, {untouched} remote row(s) not in the local file"
-            + (f", {empty_keys} local row(s) with an empty key ignored" if empty_keys else "")
+        message = f"grist: {self.doc_table}: {added} added, {changed} changed"
+        if q.absent:
+            message += f", {marked} marked absent, {brought_back} brought back"
+        message += (
+            f", {unchanged} unchanged, {skipped_new} update-only row(s) with no remote row, "
+            f"{len(outside) - marked} other remote row(s) not in the local file"
         )
+        if empty_keys:
+            message += f", {empty_keys} local row(s) with an empty key ignored"
+        logger.info(message)
         keys = [item["fields"][q.key] for item in local.values()]
-        self.provider.state.write(
-            self.query,
-            {"hash": self._upsert_hash(records, keys), "keys": sorted(keys, key=canon.sort_key), "since": self.provider.clock()},
-        )
+        entry = {"hash": self._upsert_hash(records, keys), "keys": sorted(keys, key=canon.sort_key), "since": self.provider.clock()}
+        if absent:
+            entry["absent"] = absent
+        self.provider.state.write(self.query, entry)
 
     def remove(self):
         # A push never deletes rows, and Snakemake removes the outputs of a
@@ -591,11 +679,12 @@ def drift(query: str, settings: Any, *, local_prefix: Optional[str] = ".snakemak
         raise
     if q.kind == "snapshot":
         current = canon.content_hash(q.key, q.cols, canon.snapshot_rows(records, q.key, q.cols, q.nonempty))
+        moved = current != entry["hash"]
     else:
-        current = canon.content_hash(
-            q.key, q.cols, canon.upsert_rows(canon.index_records(records, q.key), q.key, q.cols, entry["keys"])
-        )
-    if current != entry["hash"]:
+        index = canon.index_records(records, q.key)
+        current = canon.content_hash(q.key, q.cols, canon.upsert_rows(index, q.key, q.cols, entry["keys"]))
+        moved = current != entry["hash"] or bool(canon.absent_drift(index, entry["keys"], entry.get("absent") or {}))
+    if moved:
         state.delete(query)
         if local_prefix:
             Path(local_prefix, local_suffix_for(query)).unlink(missing_ok=True)
