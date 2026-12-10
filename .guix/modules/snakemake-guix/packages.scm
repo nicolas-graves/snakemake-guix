@@ -430,7 +430,7 @@ boto3.")
 (define-public python-snakemake-storage-plugin-grist
   (package
     (name "python-snakemake-storage-plugin-grist")
-    (version "0.2.0")
+    (version "0.3.0")
     (source
      (origin
        (method git-fetch)
@@ -439,7 +439,7 @@ boto3.")
               (commit (string-append "snakemake-storage-plugin-grist-" version))))
        (file-name (git-file-name name version))
        (sha256
-        (base32 "1iidcd51s92pazm5gq682phjmyqv9hwv8091mz0wippfb6hpcifz"))))
+        (base32 "0i3xymp8xr3rp1ajpf7rnqn4g0aghwfgizsaf01n67knzv1j4kcs"))))
     (build-system pyproject-build-system)
     (arguments
      (list
