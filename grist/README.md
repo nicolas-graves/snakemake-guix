@@ -180,6 +180,15 @@ rule push_propositions:
 - HTTP 429 is retried with exponential backoff, then fails.
 - A connection error or HTTP 502–504 counts as unreachable.
 
+### Firewalls
+
+Redirects are never followed. A firewall in front of Grist (Imperva/Incapsula on `grist.numerique.gouv.fr`) answers a
+request without its cookies with a 302 to the same URL, an HTML « Loading » page and `Set-Cookie`. Following it would
+turn a `PUT` into a `GET` without its body, which looks like a success. So a 3xx on Grist's own host means « not
+applied »: the client resends the same method, URL and body through the same session, which now carries the cookies,
+with a short backoff, up to 5 times, then fails naming the method, the path and the status. A redirect to another host
+is an error.
+
 ## State and planning
 
 - One JSON file per query under `state_dir`, written atomically, and not rewritten when nothing changed.

@@ -276,6 +276,22 @@ None of these need the network:
    - Status (2026-12-11): built and tested (no network), version 0.3.0 in `pyproject.toml`; the tag and the Guix
      package remain. The absent values are recorded in the state entry already coerced, so `exists()` and `drift()`
      need no columns GET. Entries without `absent` (0.2.0) still read.
+9. **0.3.1, never follow redirects** (2026-12-11). Finding, confirmed that day against `grist.numerique.gouv.fr`: an
+   Imperva/Incapsula WAF in front of Grist answers a request without its cookies with `302`, `Location:` the same URL,
+   an HTML body `<TITLE>Loading</TITLE>` and `Set-Cookie: visid_incap_…`, `incap_ses_…`; after one or two 302s a
+   `requests.Session` that kept the cookies gets the real answer. `requests` follows a 302 by turning any non-HEAD
+   method into GET and dropping the body, so a `PUT` of records would silently become a `GET` and look like success.
+   - Every request goes through the client's one session with `allow_redirects=False`.
+   - A 3xx whose `Location` is on Grist's host (or absent) means « not applied »: the same method, URL and body are
+     sent again, after the cookies it set, with a backoff from 0.5 s, sharing the 429 path's budget (`retries`, 5);
+     then a `GristError` names the method, the path and the status, never the key. A redirect to another host raises
+     at once.
+   - Tests (`tests/test_redirects.py`): a PUT bounced by a 302 with `Set-Cookie` is resent as a PUT with the same body,
+     and the resend carries the cookie (in-process fake session, and a real `requests.Session` against the local
+     server); a redirect to another host raises; endless 302s raise after the retries; planning through the WAF is
+     still GET-only.
+   - Status (2026-12-11): built and tested (no network), version 0.3.1 in `pyproject.toml`; the tag and the Guix
+     package remain.
 
 ## Open questions
 

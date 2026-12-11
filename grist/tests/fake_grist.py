@@ -61,10 +61,11 @@ class Table:
 
 
 class Response:
-    def __init__(self, status_code: int, payload: Any = None):
+    def __init__(self, status_code: int, payload: Any = None, headers: Optional[dict] = None, text: Optional[str] = None):
         self.status_code = status_code
         self._payload = payload
-        self.text = json.dumps(payload) if payload is not None else ""
+        self.headers = dict(headers or {})
+        self.text = text if text is not None else (json.dumps(payload) if payload is not None else "")
 
     def json(self):
         return self._payload
@@ -80,6 +81,27 @@ class FakeGrist:
         self.lock = threading.Lock()
         self.down = False
         self.fail_with: Optional[int] = None
+        # A WAF in front of Grist, like Imperva/Incapsula: the next `waf_bounces`
+        # requests (of method `waf_method`, if set) get a 302 to `waf_location`
+        # (None: the same URL), an HTML "Loading" page and a cookie. `seen`
+        # records every request, bounced or not.
+        self.waf_bounces = 0
+        self.waf_method: Optional[str] = None
+        self.waf_location: Optional[str] = None
+        self.seen: list[dict] = []
+
+    WAF_PAGE = "<html><head><TITLE>Loading</TITLE></head><body></body></html>"
+
+    def waf(self, method: str, path: str, params: dict, body: Any, headers: dict) -> Optional[tuple[int, Optional[str], str]]:
+        """Record the request; if the WAF bounces it, return (status, location, set-cookie)."""
+        with self.lock:
+            self.seen.append({"method": method, "path": path, "body": body, "cookie": headers.get("Cookie", "")})
+            if self.waf_bounces <= 0 or self.waf_method not in (None, method):
+                return None
+            self.waf_bounces -= 1
+            self.log.append((method, path, params))
+            n = len(self.seen)
+            return 302, self.waf_location, f"incap_ses_1={n}; path=/"
 
     def methods(self) -> list[str]:
         return [m for m, _, _ in self.log]
@@ -146,6 +168,18 @@ class FakeGrist:
                 params = {k: v[0] for k, v in parse_qs(split.query).items()}
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length)) if length else None
+                bounced = fake.waf(self.command, split.path, params, body, dict(self.headers))
+                if bounced:
+                    status, location, cookie = bounced
+                    page = fake.WAF_PAGE.encode()
+                    self.send_response(status)
+                    self.send_header("Location", location or f"http://{self.headers['Host']}{self.path}")
+                    self.send_header("Set-Cookie", cookie)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
                 status, payload = fake.handle(self.command, split.path, params, body, dict(self.headers))
                 data = json.dumps(payload).encode() if payload is not None else b"{}"
                 self.send_response(status)
@@ -168,14 +202,28 @@ class FakeGrist:
 
 
 class FakeSession:
+    """Keeps cookies, as `requests.Session` does, and refuses to follow redirects
+    (the client must pass ``allow_redirects=False``)."""
+
     def __init__(self, fake: FakeGrist):
         self.fake = fake
+        self.cookies: dict[str, str] = {}
 
-    def request(self, method, url, headers=None, params=None, json=None, timeout=None):
+    def request(self, method, url, headers=None, params=None, json=None, timeout=None, allow_redirects=True):
+        assert allow_redirects is False, "the client must not follow redirects"
         if self.fake.down:
             raise ConnectionError(f"connection refused to {url} with {headers}")
         split = urlsplit(url)
-        status, payload = self.fake.handle(method, split.path, dict(params or {}), json, dict(headers or {}))
+        headers = dict(headers or {})
+        if self.cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        bounced = self.fake.waf(method, split.path, dict(params or {}), json, headers)
+        if bounced:
+            status, location, cookie = bounced
+            name, _, value = cookie.split(";")[0].partition("=")
+            self.cookies[name] = value
+            return Response(status, headers={"Location": location or url, "Set-Cookie": cookie}, text=self.fake.WAF_PAGE)
+        status, payload = self.fake.handle(method, split.path, dict(params or {}), json, headers)
         return Response(status, payload)
 
 
