@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import numbers
+import os
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -99,6 +101,26 @@ def index_records(records: Iterable[Mapping[str, Any]], key: str) -> dict[str, d
             f"key column {key!r} has duplicate values: {', '.join(sorted(duplicates))}"
         )
     return index
+
+
+def attachment_name(path: str, content: bytes) -> str:
+    """``name-{sha256(content)[:12]}.ext``: the name a file is uploaded under.
+
+    The characters that multipart headers escape, and that Grist may not give
+    back as sent, become ``_``.
+    """
+    stem, ext = os.path.splitext(re.sub(r'[\x00-\x1f\x7f"\\%&]', "_", os.path.basename(path)))
+    return f"{stem}-{hashlib.sha256(content).hexdigest()[:12]}{ext}"
+
+
+def name_attachments(index: Mapping[str, dict], cols: Iterable[str], names: Mapping[int, str]) -> None:
+    """Replace, in the indexed rows, the attachment ids of ``cols`` by file
+    names: ``["L", 3]`` becomes ``["plan-1a2b….png"]``, an empty cell ``[]``.
+    An id without a name stays an id, equal to no name."""
+    for fields in index.values():
+        for c in cols:
+            if fields.get(c) is None or isinstance(fields[c], list):
+                fields[c] = [names.get(i, i) for i in (fields.get(c) or [])[1:]]
 
 
 def project(fields: Mapping[str, Any], key: str, cols: Sequence[str]) -> dict:

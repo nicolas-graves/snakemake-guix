@@ -1,4 +1,4 @@
-"""A small in-memory Grist, enough for the records and columns endpoints.
+"""A small in-memory Grist, enough for the records, columns and attachments endpoints.
 
 Use `FakeGrist.session()` as an injectable session, or `serve()` to run it on
 a local `http.server` thread.
@@ -7,6 +7,7 @@ a local `http.server` thread.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -81,6 +82,9 @@ class FakeGrist:
         self.lock = threading.Lock()
         self.down = False
         self.fail_with: Optional[int] = None
+        self.fail_method: Optional[str] = None  # any method when None
+        # doc -> [(file name, content)]; the attachment id is the position, from 1.
+        self.attachments: dict[str, list[tuple[str, bytes]]] = {}
         # A WAF in front of Grist, like Imperva/Incapsula: the next `waf_bounces`
         # requests (of method `waf_method`, if set) get a 302 to `waf_location`
         # (None: the same URL), an HTML "Loading" page and a cookie. `seen`
@@ -109,7 +113,7 @@ class FakeGrist:
     def handle(self, method: str, path: str, params: dict, body: Any, headers: dict) -> tuple[int, Any]:
         with self.lock:
             self.log.append((method, path, params))
-            if self.fail_with:
+            if self.fail_with and self.fail_method in (None, method):
                 status, self.fail_with = self.fail_with, None
                 return status, {"error": "injected"}
             if self.get_only and method != "GET":
@@ -117,6 +121,16 @@ class FakeGrist:
             if headers.get("Authorization") != f"Bearer {self.api_key}":
                 return 401, {"error": "Unauthorized"}
             parts = [unquote(p) for p in path.strip("/").split("/")]
+            if len(parts) == 4 and parts[:2] == ["api", "docs"] and parts[3] == "attachments":
+                files = self.attachments.setdefault(parts[2], [])
+                if method == "POST":
+                    name, content, mime = body
+                    if not mime:  # as grist.numerique.gouv.fr does (2026-12-23)
+                        return 500, None
+                    files.append((name, content))
+                    return 200, [len(files)]
+                return 200, {"records": [{"id": i, "fields": {"fileName": n, "fileSize": len(c)}}
+                                         for i, (n, c) in enumerate(files, 1)]}
             if len(parts) != 6 or parts[:2] != ["api", "docs"] or parts[3] != "tables":
                 return 404, {"error": "not found"}
             doc, table_id, what = parts[2], parts[4], parts[5]
@@ -167,7 +181,13 @@ class FakeGrist:
                 split = urlsplit(self.path)
                 params = {k: v[0] for k, v in parse_qs(split.query).items()}
                 length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length)) if length else None
+                raw = self.rfile.read(length)
+                if (self.headers.get("Content-Type") or "").startswith("multipart/form-data"):
+                    part = re.search(rb'name="upload"; filename="(.*?)"\r\n(?:Content-Type: (.*?)\r\n)?\r\n(.*)\r\n--',
+                                     raw, re.S)
+                    body = (part[1].decode(), part[3], (part[2] or b"").decode())
+                else:
+                    body = json.loads(raw) if raw else None
                 bounced = fake.waf(self.command, split.path, params, body, dict(self.headers))
                 if bounced:
                     status, location, cookie = bounced
@@ -209,21 +229,23 @@ class FakeSession:
         self.fake = fake
         self.cookies: dict[str, str] = {}
 
-    def request(self, method, url, headers=None, params=None, json=None, timeout=None, allow_redirects=True):
+    def request(self, method, url, headers=None, params=None, json=None, timeout=None, allow_redirects=True,
+                files=None):
         assert allow_redirects is False, "the client must not follow redirects"
         if self.fake.down:
             raise ConnectionError(f"connection refused to {url} with {headers}")
         split = urlsplit(url)
         headers = dict(headers or {})
+        body = files["upload"] if files else json
         if self.cookies:
             headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
-        bounced = self.fake.waf(method, split.path, dict(params or {}), json, headers)
+        bounced = self.fake.waf(method, split.path, dict(params or {}), body, headers)
         if bounced:
             status, location, cookie = bounced
             name, _, value = cookie.split(";")[0].partition("=")
             self.cookies[name] = value
             return Response(status, headers={"Location": location or url, "Set-Cookie": cookie}, text=self.fake.WAF_PAGE)
-        status, payload = self.fake.handle(method, split.path, dict(params or {}), json, headers)
+        status, payload = self.fake.handle(method, split.path, dict(params or {}), body, headers)
         return Response(status, payload)
 
 

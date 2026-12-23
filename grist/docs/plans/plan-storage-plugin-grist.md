@@ -43,7 +43,7 @@ Out of scope. These stay in the consumer's scripts, which call the Grist API dir
 - access rules, column descriptions and the document tour;
 - deleting rows, which the plugin never does;
 - who edited a row (`/api/docs/{doc}/states`);
-- attachments (the workbooks' diagrams). This can be reconsidered after a workbook trial;
+- downloading or deleting attachments (an upsert uploads them since 0.4.0, see the README);
 - transactions across several tables, because the storage interface has no such notion (same limit as sqlsink).
 
 ## Queries
@@ -302,4 +302,4 @@ None of these need the network:
   Settled in 0.2.0 (2026-12-10): no `GRIST_API_KEY`. Besides the exported key, the plugin reads a SOPS reference
   (`credentials`), so a consumer runs plain `snakemake grist_all` with the key kept in its encrypted secrets. The
   reference is resolved lazily: a run that sends no request decrypts nothing.
-- **Attachments**, for the workbooks' diagrams. Only if a workbook trial needs them.
+- **Attachments.** Settled in 0.4.0 (2026-12-23): an upsert fills an `Attachments` column from local files.

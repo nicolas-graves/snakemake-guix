@@ -165,6 +165,30 @@ rule push_propositions:
 - A key that comes back is ticked again by the normal upsert, and counted as brought back.
 - Someone who ticks an unticked row by hand makes `exists()` false: the next run unticks it again.
 
+### Attachments
+
+Since 0.4.0, an upsert fills a column of type `Attachments`. In the local rows, its cell is a list of local file paths;
+`null` or `[]` empties it:
+
+```json
+{"rows": [{"Cle": "svg", "Capture": ["grist/captures/svg.png"]}, {"Cle": "cache", "Capture": null}]}
+```
+
+- **A relative path starts at Snakemake's working directory**, not at the JSON file. List the files among the inputs of
+  the push rule: that is what reruns it when an image changes.
+- A file is uploaded as `svg-1a2b3c4d5e6f.png`, with the first 12 hex digits of the sha256 of its content. Cells are
+  compared, and the state is hashed, by these names, never by attachment ids. So an unchanged file is not uploaded again
+  and changes nothing; a changed one is, and changes its cell. In the name, control characters and `"`, `\`, `%`, `&`
+  become `_`.
+- A name that the document already has is reused, in any table of the document. The order of the files counts.
+- Every file is read before anything is written: an unreadable one is an error. The uploads come next, one file per
+  request, then the rows.
+- The server sets the largest file size (`GRIST_MAX_UPLOAD_ATTACHMENT_MB`; 10 MiB on `grist.numerique.gouv.fr` in
+  December 2026) and answers HTTP 413 above it. No row is written then.
+- The plugin never deletes an attachment. Grist itself drops those that no cell has used for 7 days.
+- Planning sends one more GET per document, for the names. Reading the upsert object back gives the names.
+- A snapshot keeps the cell as the records API returns it: `["L", id, …]`.
+
 ## Settings
 
 | Setting | Notes |
@@ -226,7 +250,7 @@ or newer.
 - Within one run, Snakemake reruns every dependent of a rerun job. A byte-stable receipt is what keeps the *next* run
   from doing anything.
 - Out of scope: creating documents, tables, columns and formulas; access rules; deleting rows; per-row authorship;
-  attachments.
+  downloading or deleting attachments.
 
 ## Tests
 

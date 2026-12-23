@@ -1,9 +1,9 @@
-"""Grist REST client: records GET, columns GET, records PUT.
+"""Grist REST client: records GET, columns GET, records PUT, attachments GET and POST.
 
 The HTTP session is injectable: anything with
 ``request(method, url, headers=..., params=..., json=..., timeout=...,
-allow_redirects=...)`` returning an object with ``status_code``, ``headers``,
-``json()`` and ``text`` will do.
+allow_redirects=...)``, plus ``files=...`` for an upload, returning an object
+with ``status_code``, ``headers``, ``json()`` and ``text`` will do.
 The API key is only ever sent in the ``Authorization: Bearer`` header; it
 never appears in a URL, a log line or an exception message. It may be a
 zero-argument callable, called once, at the first request: a run that never
@@ -20,6 +20,7 @@ backoff. A redirect to another host is an error.
 
 from __future__ import annotations
 
+import mimetypes
 import time
 from typing import Any, Callable, Optional, Union
 from urllib.parse import quote, urljoin, urlsplit
@@ -65,23 +66,31 @@ class GristClient:
             self._api_key = self._api_key()
         return self._api_key
 
-    def _url(self, doc: str, table: str, what: str) -> str:
-        return f"{self.base}/api/docs/{quote(doc, safe='')}/tables/{quote(table, safe='')}/{what}"
+    def _url(self, doc: str, table: Optional[str], what: str) -> str:
+        tables = f"/tables/{quote(table, safe='')}" if table else ""
+        return f"{self.base}/api/docs/{quote(doc, safe='')}{tables}/{what}"
 
-    def _request(self, method: str, doc: str, table: str, what: str, *, params=None, body=None):
+    def _request(self, method: str, doc: str, table: Optional[str], what: str, *, params=None, body=None, upload=None):
+        """``table`` is None for a call on the whole document. ``upload`` is a
+        (name, content, MIME type) triple, sent as multipart; `requests`
+        builds the body from it again at each resend."""
         headers = {"Accept": "application/json"}
         api_key = self.api_key()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         url = self._url(doc, table, what)
-        where = f"{method} {what} of {doc}/{table}"
+        where = f"{method} {what} of {doc}/{table}" if table else f"{method} {what} of {doc}"
+        multipart = {}
+        if upload:
+            where += f", file {upload[0]!r}"
+            multipart = {"files": {"upload": upload}}
         delay = 1.0
         bounce = 0.5
         for attempt in range(self.retries + 1):
             try:
                 response = self.session.request(
                     method, url, headers=headers, params=params, json=body, timeout=self.timeout,
-                    allow_redirects=False,
+                    allow_redirects=False, **multipart,
                 )
             except Exception as e:  # connection refused, DNS, timeout...
                 # The exception text may quote the request; keep only its type.
@@ -114,12 +123,13 @@ class GristClient:
                     f"Grist refused {where} (HTTP {status}): check the document's access and the {KEY_SETTING} setting"
                 )
             if status == 404:
-                raise GristError(f"Grist found no document {doc!r} or table {table!r} ({where}, HTTP 404)")
+                missing = f"document {doc!r} or table {table!r}" if table else f"document {doc!r}"
+                raise GristError(f"Grist found no {missing} ({where}, HTTP 404)")
             if status in (502, 503, 504):
                 raise GristUnreachable(f"Grist at {self.base} unavailable ({where}, HTTP {status})")
             if status >= 400:
                 raise GristError(f"Grist failed {where} (HTTP {status}): {_short(response)}")
-            return response.json() if method == "GET" else None
+            return response.json() if method != "PUT" else None
         raise GristError(f"Grist kept rate-limiting {where} (HTTP 429 after {self.retries} retries)")
 
     def get_records(self, doc: str, table: str) -> list[dict]:
@@ -135,6 +145,19 @@ class GristClient:
         if noadd:
             params["noadd"] = "true"
         self._request("PUT", doc, table, "records", params=params, body={"records": records})
+
+    def get_attachments(self, doc: str) -> dict[int, str]:
+        """Attachment id -> file name, over the whole document. The listing is
+        not paginated: without ``limit`` it holds every attachment."""
+        records = self._request("GET", doc, None, "attachments")["records"]
+        return {r["id"]: r["fields"]["fileName"] for r in records}
+
+    def add_attachment(self, doc: str, name: str, content: bytes) -> int:
+        """Upload one file and return its attachment id. Grist answers HTTP
+        500 to a file sent without a MIME type."""
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        (attachment,) = self._request("POST", doc, None, "attachments", upload=(name, content, mime))
+        return attachment
 
 
 def _short(response: Any) -> str:

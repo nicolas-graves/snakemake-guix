@@ -14,12 +14,16 @@ Two kinds of object, both keyed on one column of a Grist table:
         ``frozen`` column would change on a row where a ``guard`` column is
         filled. With ``absent``, a remote row whose key is not in the local
         file gets each listed column set to its value (``noadd``).
+        A cell of an ``Attachments`` column is a list of local file paths: the
+        plugin uploads the files that the document lacks, under a name that
+        carries a hash of their content, and compares cells by those names.
 
 Rows with an empty key (null, ``""`` or 0) are outside both kinds of object.
 
 While Snakemake builds the DAG (``exists()``, ``mtime()``, ``inventory()``)
 the plugin only sends GET requests, at most one records GET per table and
-build; the local state is written on local disk only.
+build (and one attachments GET per document, for an upsert that filled an
+``Attachments`` column); the local state is written on local disk only.
 
 The key is the ``api_key`` setting, or else the ``api_key`` of a section of a
 SOPS document named by the ``credentials`` reference (``PATH#section``). The
@@ -40,7 +44,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Mapping, Optional
+from typing import Any, Callable, Iterable, List, Mapping, Optional
 from urllib.parse import parse_qs, quote, urlsplit
 
 from snakemake_interface_common.exceptions import WorkflowError
@@ -251,25 +255,32 @@ class StorageProvider(StorageProviderBase):
             )
         self.client = GristClient(self.settings.url, lambda: resolve_api_key(self.settings))
         self.state = StateStore(self.settings.state_dir)
-        # Planning cache: (doc, table) -> records, or None when unreachable.
-        self._records: dict[tuple[str, str], Optional[list]] = {}
+        # Planning cache: (doc, table) -> records and (doc, None) -> attachment
+        # names, or None when unreachable.
+        self._cache: dict[tuple[str, Optional[str]], Any] = {}
         self.clock = time.time
 
     def records(self, doc: str, table: str) -> Optional[list]:
         """The table's records, one GET per table until invalidated. None when
         Grist is unreachable and ``on_unreachable`` is ``assume-current``."""
-        k = (doc, table)
-        if k not in self._records:
+        return self._cached((doc, table), lambda: self.client.get_records(doc, table), f"{doc}/{table}")
+
+    def attachments(self, doc: str) -> Optional[dict[int, str]]:
+        """The document's attachment names by id, cached like `records`."""
+        return self._cached((doc, None), lambda: self.client.get_attachments(doc), f"the attachments of {doc}")
+
+    def _cached(self, k: tuple[str, Optional[str]], fetch: Callable[[], Any], what: str) -> Any:
+        if k not in self._cache:
             try:
-                self._records[k] = self.client.get_records(doc, table)
+                self._cache[k] = fetch()
             except GristUnreachable as e:
                 if self.settings.on_unreachable == "error":
                     raise WorkflowError(str(e)) from None
-                self.logger.warning(f"grist: {e}; assuming {doc}/{table} is current")
-                self._records[k] = None
+                self.logger.warning(f"grist: {e}; assuming {what} is current")
+                self._cache[k] = None
             except GristError as e:
                 raise WorkflowError(str(e)) from None
-        return self._records[k]
+        return self._cache[k]
 
     def api_key(self) -> Optional[str]:
         """The key the provider sends, resolved now if it was not yet; for rules
@@ -280,7 +291,8 @@ class StorageProvider(StorageProviderBase):
             raise WorkflowError(str(e)) from None
 
     def invalidate(self, doc: str, table: str) -> None:
-        self._records.pop((doc, table), None)
+        self._cache.pop((doc, table), None)
+        self._cache.pop((doc, None), None)
 
     @classmethod
     def example_queries(cls) -> List[ExampleQuery]:
@@ -401,11 +413,19 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
         except GristError as e:
             raise WorkflowError(str(e)) from None
 
-    def _index(self, records: list) -> dict:
+    def _names(self, entry: Optional[dict]) -> Optional[dict[int, str]]:
+        """The document's attachment names, asked for only when the recorded
+        push filled an ``Attachments`` column."""
+        return self.provider.attachments(self.q.doc) if entry and entry.get("attachments") else {}
+
+    def _index(self, records: list, attachments: Iterable[str] = (), names: Mapping[int, str] = {}) -> dict:
+        """The rows by key, with file names in the ``attachments`` columns."""
         try:
-            return canon.index_records(records, self.q.key)
+            index = canon.index_records(records, self.q.key)
         except canon.DuplicateKeyError as e:
             raise WorkflowError(f"Grist table {self.doc_table}: {e}") from None
+        canon.name_attachments(index, attachments, names)
+        return index
 
     def _snapshot(self, records: list) -> tuple[list, str]:
         q = self.q
@@ -415,16 +435,16 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
             raise WorkflowError(f"Grist table {self.doc_table}: {e}") from None
         return rows, canon.content_hash(q.key, q.cols, rows)
 
-    def _upsert_hash(self, records: list, keys: list) -> str:
+    def _upsert_hash(self, index: dict, keys: list) -> str:
         q = self.q
-        return canon.content_hash(q.key, q.cols, canon.upsert_rows(self._index(records), q.key, q.cols, keys))
+        return canon.content_hash(q.key, q.cols, canon.upsert_rows(index, q.key, q.cols, keys))
 
-    def _upsert_current(self, records: list, entry: dict) -> bool:
+    def _upsert_current(self, index: dict, entry: dict) -> bool:
         """The remote matches the entry: same hash over its keys, and every row
         outside them still holds the recorded ``absent`` values."""
-        if self._upsert_hash(records, entry["keys"]) != entry["hash"]:
+        if self._upsert_hash(index, entry["keys"]) != entry["hash"]:
             return False
-        return not canon.absent_drift(self._index(records), entry["keys"], entry.get("absent") or {})
+        return not canon.absent_drift(index, entry["keys"], entry.get("absent") or {})
 
     def exists(self) -> bool:
         q = self.q
@@ -437,11 +457,11 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
         entry = self.provider.state.read(self.query)
         if entry is None:
             return False
-        records = self._records()
-        if records is None:
+        records, names = self._records(), self._names(entry)
+        if records is None or names is None:
             return True
         check_columns(q, self._present_columns(records), self.doc_table, q.cols + q.guard)
-        return self._upsert_current(records, entry)
+        return self._upsert_current(self._index(records, entry.get("attachments") or (), names), entry)
 
     def mtime(self) -> float:
         q = self.q
@@ -480,9 +500,12 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
                 {"doc": q.doc, "table": q.table, "key": q.key, "cols": list(q.cols), "hash": content_hash, "rows": rows}
             )
             return
-        entry = self.provider.state.read(self.query)
-        keys = entry["keys"] if entry else []
-        rows = [r for r in canon.upsert_rows(self._index(records), q.key, q.cols, keys) if "_absent" not in r]
+        entry = self.provider.state.read(self.query) or {"keys": []}
+        keys, names = entry["keys"], self._names(entry)
+        if names is None:
+            raise WorkflowError(f"Grist is unreachable: cannot retrieve {self.doc_table}")
+        index = self._index(records, entry.get("attachments") or (), names)
+        rows = [r for r in canon.upsert_rows(index, q.key, q.cols, keys) if "_absent" not in r]
         self._write_local({"rows": rows})
 
     # -- storing (the only place that writes to Grist) --
@@ -506,6 +529,22 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
                 raise WorkflowError(f"{path}: row {i} has column(s) outside cols: {', '.join(extra)}")
         return rows
 
+    def _read_files(self, cell: Any, where: str) -> dict[str, bytes]:
+        """The files of a local ``Attachments`` cell, by uploaded name. A
+        relative path starts at Snakemake's working directory."""
+        if cell is not None and not (isinstance(cell, list) and all(isinstance(p, str) and p for p in cell)):
+            raise WorkflowError(f"{where}: an Attachments cell must be a list of file paths, or null")
+        files = {}
+        for path in cell or []:
+            try:
+                content = Path(path).read_bytes()
+            except OSError as e:
+                raise WorkflowError(
+                    f"{where}: cannot read {path} from {Path.cwd()} ({e.strerror}); nothing was written"
+                ) from None
+            files[canon.attachment_name(path, content)] = content
+        return files
+
     def store_object(self):
         q = self.q
         if q.kind != "upsert":
@@ -518,9 +557,14 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
             check_columns(q, set(types), self.doc_table, q.cols + q.guard)
             self.provider.invalidate(q.doc, q.table)
             records = client.get_records(q.doc, q.table)
+            attachments = [c for c in q.cols if types[c] == "Attachments" and c != q.key]
+            names = client.get_attachments(q.doc) if attachments else {}
         except GristError as e:
             raise WorkflowError(str(e)) from None
-        remote = self._index(records)
+        remote = self._index(records, attachments, names)
+        # Uploaded name -> id, the oldest when a name is there twice.
+        ids = {name: i for i, name in sorted(names.items(), reverse=True)}
+        to_upload: dict[str, bytes] = {}
 
         local: dict[str, dict] = {}
         empty_keys = 0
@@ -532,6 +576,11 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
             k = canon.key_of(fields[q.key])
             if k in local:
                 raise WorkflowError(f"{self.local_path()}: key {k} appears twice")
+            for c in attachments:
+                if c in fields:
+                    files = self._read_files(row[c], f"{self.local_path()}: {q.key}={k}, {c}")
+                    fields[c] = list(files)
+                    to_upload.update((name, content) for name, content in files.items() if name not in ids)
             local[k] = {"fields": fields, "update_only": bool(row.get(UPDATE_ONLY))}
 
         # The guard: check every row before anything is written.
@@ -594,8 +643,17 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
                 absent_batches.setdefault(tuple(sorted(send)), []).append({"require": {q.key: current[q.key]}, "fields": send})
         marked = sum(len(v) for v in absent_batches.values())
 
-        sent = 0
+        sent = uploaded = 0
         try:
+            # Every upload comes before the first row: names become ids.
+            for record in (r for out in batches.values() for r in out):
+                for c in (c for c in attachments if c in record["fields"]):
+                    cell = record["fields"][c]
+                    for name in cell:
+                        if name not in ids:
+                            ids[name] = client.add_attachment(q.doc, name, to_upload[name])
+                            uploaded += 1
+                    record["fields"][c] = ["L", *(ids[name] for name in cell)] if cell else None
             requests_out = [(update_only, out) for (_, update_only), out in sorted(batches.items())]
             requests_out += [(True, out) for _, out in sorted(absent_batches.items())]
             for noadd, records_out in requests_out:
@@ -605,6 +663,7 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
                     sent += len(chunk)
             if sent:
                 records = client.get_records(q.doc, q.table)
+                names = client.get_attachments(q.doc) if attachments else {}
         except GristError as e:
             raise WorkflowError(str(e)) from None
         finally:
@@ -616,13 +675,18 @@ class StorageObject(StorageObjectRead, StorageObjectWrite):
             f", {unchanged} unchanged, {skipped_new} update-only row(s) with no remote row, "
             f"{len(outside) - marked} other remote row(s) not in the local file"
         )
+        if attachments:
+            message += f", {uploaded} file(s) uploaded"
         if empty_keys:
             message += f", {empty_keys} local row(s) with an empty key ignored"
         logger.info(message)
         keys = [item["fields"][q.key] for item in local.values()]
-        entry = {"hash": self._upsert_hash(records, keys), "keys": sorted(keys, key=canon.sort_key), "since": self.provider.clock()}
+        index = self._index(records, attachments, names)
+        entry = {"hash": self._upsert_hash(index, keys), "keys": sorted(keys, key=canon.sort_key), "since": self.provider.clock()}
         if absent:
             entry["absent"] = absent
+        if attachments:
+            entry["attachments"] = attachments
         self.provider.state.write(self.query, entry)
 
     def remove(self):
@@ -671,8 +735,11 @@ def drift(query: str, settings: Any, *, local_prefix: Optional[str] = ".snakemak
     entry = state.read(query)
     if entry is None:
         return "ok"
+    client = GristClient(url, lambda: resolve_api_key(settings), session=session)
+    attachments = entry.get("attachments") or ()
     try:
-        records = GristClient(url, lambda: resolve_api_key(settings), session=session).get_records(q.doc, q.table)
+        records = client.get_records(q.doc, q.table)
+        names = client.get_attachments(q.doc) if attachments else {}
     except GristUnreachable:
         if (_setting(settings, "on_unreachable") or "error") == "assume-current":
             return "ok"
@@ -682,6 +749,7 @@ def drift(query: str, settings: Any, *, local_prefix: Optional[str] = ".snakemak
         moved = current != entry["hash"]
     else:
         index = canon.index_records(records, q.key)
+        canon.name_attachments(index, attachments, names)
         current = canon.content_hash(q.key, q.cols, canon.upsert_rows(index, q.key, q.cols, entry["keys"]))
         moved = current != entry["hash"] or bool(canon.absent_drift(index, entry["keys"], entry.get("absent") or {}))
     if moved:
