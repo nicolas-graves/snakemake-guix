@@ -8,9 +8,6 @@ profile:
 build:
 	$(GUIX) build -L .guix/modules -f guix.scm -K
 
-install:
-	$(GUIX) install -L .guix/modules snakemake-guix-remote-execution
-
 test:
 	pytest -q deployment/tests
 	pytest -q -c executor/pyproject.toml executor/tests
