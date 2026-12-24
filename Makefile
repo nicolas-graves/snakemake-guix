@@ -1,14 +1,15 @@
 MAKEFILE_FLAGS += --always-make
+GUIX ?= .guix-profile/guix/bin/guix
 
 profile:
 	mkdir -p .guix-profile
 	guix pull --allow-downgrades --disable-authentication --channels=./channels.scm --profile=.guix-profile/guix
 
 build:
-	.guix-profile/guix/bin/guix build -f guix.scm -K
+	$(GUIX) build -L .guix/modules -f guix.scm -K
 
 install:
-	.guix-profile/guix/bin/guix install -L .guix/modules snakemake-guix-remote-execution
+	$(GUIX) install -L .guix/modules snakemake-guix-remote-execution
 
 test:
 	pytest -q deployment/tests
@@ -16,4 +17,4 @@ test:
 	pytest -q -c grist/pyproject.toml grist/tests
 
 development-shell:
-	guix shell -D --file=guix.scm
+	$(GUIX) shell -L .guix/modules -D --file=guix.scm
